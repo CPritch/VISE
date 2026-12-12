@@ -61,6 +61,10 @@ private:
         uint8_t* table = nullptr;
         uint32_t values = 0;
         uint64_t built_from = 0;  // PC's value table pointer when built
+        uint32_t last_active = 0;
+        uint32_t bound = 0;
+        uint32_t dev_slot = 0;
+        void* pad = nullptr;
         std::vector<void*> owned;
     };
 
@@ -69,6 +73,10 @@ private:
     bool build_shadow(Shadow& s) noexcept;
     void fill_shadow(Shadow& s, uint32_t user_slot) noexcept;
     bool install_hook() noexcept;
+    // Makes a routed ped player-capable: its own C33 (player control
+    // component) and the C12 player bit. Returns false if it could not.
+    bool promote(void* ped) noexcept;
+    void demote(void* ped) noexcept;
     void log(vise_log_level_t level, const std::string& line) const;
 
     uintptr_t base_ = 0;
@@ -86,6 +94,14 @@ private:
     std::array<Live, max_user_slots> live_{};
 
     std::array<Shadow, max_user_slots> shadows_{};
+    std::atomic<uint64_t> routed_hits_{0};
+    std::atomic<uint64_t> asked_{0};
+    std::atomic<uint64_t> refused_{0};
+    std::array<void*, max_user_slots> promoted_{};
+    std::array<vise_entity_handle_v1, max_user_slots> promoted_handle_{};
+    uint64_t logged_hits_ = 0;
+    uint32_t ticks_ = 0;
+    std::array<bool, max_user_slots> resolved_{};
     JumpHook hook_;
     std::atomic<void*> original_{nullptr};
 

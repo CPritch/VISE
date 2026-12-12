@@ -13,6 +13,12 @@
 namespace vise::core {
 namespace {
 
+template <class T> T& at(void* p, std::size_t off)
+{
+    return *reinterpret_cast<T*>(static_cast<uint8_t*>(p) + off);
+}
+
+
 // Build 1.0.2.1 RVAs. Sources: couch-vi docs/re/slot1-recipe.md,
 // docs/re/second-control.md.
 constexpr uintptr_t kInputUserMgr = 0x09AB3020;
@@ -31,6 +37,18 @@ constexpr uintptr_t kRemoveFromAll = 0x02211520;  // void(mgr*, const rec*)
 constexpr uintptr_t kAddToSlot = 0x022115F0;      // void(slot*, const rec*)
 constexpr uintptr_t kControlForPed = 0x050718C0;  // CControl*(CPed*, bool check_disabled)
 constexpr uintptr_t kPadObject = 0x052F40F0;      // pad*(int index)
+constexpr uintptr_t kPedFromHandle = 0x0526E340;  // CPed*(const ScriptHandle*), NULL if not a ped
+constexpr uintptr_t kDeviceSlot = 0x054579F0;     // int(device*): index in g_InputDevices
+constexpr uintptr_t kC12 = 0x04E59150;            // C12*(u32 ecs handle), NULL if none
+constexpr uintptr_t kC33Pool = 0x099AAFF8;        // pool* (element 0x33C0)
+constexpr uintptr_t kPoolHook = 0x0004C030;       // void(pool*, elem*)
+constexpr uintptr_t kC33Ctor = 0x03CB18C0;        // void(c33*)
+constexpr uintptr_t kC33SubInit = 0x05CAD3E0;     // void(c33+0xA0, ctx)
+constexpr uintptr_t kC33SubCtx = 0x00388470;      // ctx*()
+constexpr uintptr_t kEnsureC33 = 0x05A87A70;      // void(ped*, c33*), no-op if it has one
+constexpr uintptr_t kAttachC33 = 0x040FC2B0;      // void(ped*): attach C12+0x80 if set
+constexpr uintptr_t kSetPlayerBit = 0x00B4AF80;   // void(C12*, bool): C12+0x2B bit 0x02
+constexpr uintptr_t kGetC33 = 0x04DA6540;         // C33*(u32 ecs handle) via the ECS table
 
 constexpr uintptr_t kPlayerControl = 0x0AB778D0;
 constexpr std::size_t kControlSize = 0x38C0;
@@ -53,7 +71,26 @@ constexpr Expected kExpected[] = {
     {kControlForPed,
      {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xB9, 0x9C, 0x00, 0x00, 0x00}, 13},
     {kPadObject, {0x85, 0xC9, 0x78, 0x26, 0x89, 0xC8, 0x48, 0x8D, 0x0D}, 9},
+    {kPedFromHandle, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8}, 6},
+    {kDeviceSlot, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8D, 0x0D}, 11},
+    {kC12, {0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00}, 12},
+    {kPoolHook, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20}, 11},
+    {kC33Ctor, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53}, 12},
+    {kC33SubInit, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xD2}, 9},
+    {kC33SubCtx, {0x48, 0x83, 0xEC, 0x28, 0xE8}, 5},
+    {kEnsureC33, {0x44, 0x8B, 0x81, 0x9C, 0x00, 0x00, 0x00, 0x49, 0x89, 0xD1}, 10},
+    {kAttachC33, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x8B, 0x89, 0x9C, 0x00}, 12},
+    {kSetPlayerBit, {0x8A, 0x41, 0x2B, 0xA8, 0x02, 0x41, 0x0F, 0x94, 0xC0, 0x41, 0x30, 0xD0}, 12},
 };
+
+// Gamepad input codes (docs/re/handles-bindings.md): 0x3000 + k is button bit
+// k of the pad's mask at +0x30, except the analog triggers.
+constexpr uint32_t kCodeFirst = 0x3000;
+constexpr uint32_t kCodeLT = 0x3009;
+constexpr uint32_t kCodeRT = 0x300C;
+constexpr uint32_t kCodeSticks = 0x3010;  // LX, LY, RX, RY
+constexpr uint32_t kCodeLast = 0x3013;
+constexpr uint32_t kCodeNone = 0xF000;
 
 // push rsi; push rdi; push rbx; sub rsp,0x20 (7 bytes, no RIP-relative operand).
 constexpr std::size_t kControlForPedMove = 7;
@@ -62,11 +99,38 @@ using LockFn = void (*)(void*);
 using RecordFn = void (*)(void*, const void*);
 using ControlForPedFn = void* (*)(void*, bool);
 using PadObjectFn = void* (*)(int);
-using PadReadFn = float (*)(void*, uint32_t, void*);
+using PedFromHandleFn = void* (*)(const vise_entity_handle_v1*);
+using DeviceSlotFn = int (*)(void*);
+using C12Fn = uint8_t* (*)(uint32_t);
+using VoidPtrFn = void (*)(void*);
+using VoidPtrPtrFn = void (*)(void*, void*);
+using CtxFn = void* (*)();
+using SetBitFn = void (*)(void*, bool);
 
-template <class T> T& at(void* p, std::size_t off)
+bool pad_code(uint32_t code)
 {
-    return *reinterpret_cast<T*>(static_cast<uint8_t*>(p) + off);
+    return code >= kCodeFirst && code <= kCodeLast;
+}
+
+// The pad's current value for a gamepad code.
+float pad_value(uint8_t* pad, uint32_t code)
+{
+    if (code >= kCodeSticks)
+        return at<float>(pad, 0x38 + (code - kCodeSticks) * 4);
+    if (code == kCodeLT)
+        return at<float>(pad, 0x48);
+    if (code == kCodeRT)
+        return at<float>(pad, 0x4C);
+    return (at<uint32_t>(pad, 0x30) >> (code - kCodeFirst)) & 1u ? 1.0f : 0.0f;
+}
+
+// One binding entry's contribution, as the trigger path computes it (0x00EE9030):
+// flags bit 1 = full signed axis, bit 0 = invert.
+float entry_value(float v, uint8_t flags)
+{
+    if (flags & 1u)
+        v = -v;
+    return (flags & 2u) ? v : (v > 0.0f ? v : 0.0f);
 }
 
 void reset_lock(uint8_t* lock)
@@ -247,11 +311,15 @@ void* GamePlayerInput::control_for_ped_detour(void* ped, bool check_disabled)
         for (uint32_t i = 1; i < max_user_slots; ++i) {
             if (self->live_[i].ped.load(std::memory_order_acquire) != ped)
                 continue;
+            self->asked_.fetch_add(1, std::memory_order_relaxed);
             void* shadow = self->live_[i].control.load(std::memory_order_acquire);
             // Keep the game's own checks (player bits, C33, global input block):
             // route only when it would have given this ped a control at all.
-            if (shadow && original && original(ped, check_disabled))
+            if (shadow && original && original(ped, check_disabled)) {
+                self->routed_hits_.fetch_add(1, std::memory_order_relaxed);
                 return shadow;
+            }
+            self->refused_.fetch_add(1, std::memory_order_relaxed);
             break;
         }
     }
@@ -260,9 +328,8 @@ void* GamePlayerInput::control_for_ped_detour(void* ped, bool check_disabled)
 
 void* GamePlayerInput::resolve_ped(const vise_entity_handle_v1& ped) const noexcept
 {
-    // TODO(couch-vi RE): script entity handle -> CPed*. Pending.
-    (void)ped;
-    return nullptr;
+    vise_entity_handle_v1 copy = ped;
+    return reinterpret_cast<PedFromHandleFn>(base_ + kPedFromHandle)(&copy);
 }
 
 bool GamePlayerInput::build_shadow(Shadow& s) noexcept
@@ -294,6 +361,11 @@ bool GamePlayerInput::build_shadow(Shadow& s) noexcept
             if (!own)
                 return false;  // leaks the partial build; out of memory anyway
             std::memcpy(own, src, cnt * kSourceEntry);
+            for (uint32_t k = 0; k < cnt; ++k) {
+                // Start idle: nothing P1 held at copy time carries over.
+                at<float>(own, k * kSourceEntry + 0x04) = 0.0f;
+                at<float>(own, k * kSourceEntry + 0x0C) = 0.0f;
+            }
             owned.push_back(own);
             at<void*>(e, 0xD8) = own;
         }
@@ -311,9 +383,162 @@ bool GamePlayerInput::build_shadow(Shadow& s) noexcept
 
 void GamePlayerInput::fill_shadow(Shadow& s, uint32_t user_slot) noexcept
 {
-    // TODO(couch-vi RE): pad code -> value handle bindings. Pending.
-    (void)s;
-    (void)user_slot;
+    auto* pad = static_cast<uint8_t*>(reinterpret_cast<PadObjectFn>(base_ + kPadObject)(
+        static_cast<int>(user_slot)));
+    if (!pad)
+        return;
+    const int dev = reinterpret_cast<DeviceSlotFn>(base_ + kDeviceSlot)(pad);
+    const uint32_t dev_slot = static_cast<uint32_t>(dev) & 0xFFu;
+    s.pad = pad;
+    s.dev_slot = dev_slot;
+    uint32_t bound_values = 0;
+
+    // Each value's own trigger list is the static binding table (0x001D67C0).
+    // The trigger objects are PC's; they are only read here.
+    uint32_t active = 0;
+    for (uint32_t h = 1; h < s.values; ++h) {
+        uint8_t* e = s.table + h * kValueEntry;
+        const uint32_t ntrig = at<uint32_t>(e, 0x04);
+        auto** trig = at<uint8_t**>(e, 0x08);
+        auto* src = at<uint8_t*>(e, 0xD8);
+        if (!trig || !src || at<uint32_t>(e, 0xD4) == 0)
+            continue;
+        bool bound = false;
+        float best = 0.0f;
+        uint32_t best_code = 0;
+        for (uint32_t t = 0; t < ntrig && t < 32; ++t) {
+            if (!trig[t])
+                continue;
+            auto* combo = at<uint8_t*>(trig[t], 0x10);
+            if (!combo)
+                continue;
+            const uint32_t count = at<uint32_t>(combo, 0x04);
+            auto* entries = at<uint8_t*>(combo, 0x08);
+            for (uint32_t k = 0; entries && k < count && k < 16; ++k) {
+                const uint8_t* en = entries + k * 12;
+                const uint32_t code = *reinterpret_cast<const uint32_t*>(en);
+                const uint32_t code2 = *reinterpret_cast<const uint32_t*>(en + 4);
+                const uint8_t flags = en[8];
+                if (!pad_code(code))
+                    continue;
+                bound = true;
+                float v = entry_value(pad_value(pad, code), flags);
+                if (code2 != kCodeNone && pad_code(code2))
+                    v -= entry_value(pad_value(pad, code2), flags);
+                if (std::fabs(v) > std::fabs(best)) {
+                    best = v;
+                    best_code = code;
+                }
+            }
+        }
+        if (!bound)
+            continue;
+        ++bound_values;
+        // Source 0, as the frame advance and event write leave it.
+        at<uint64_t>(src, 0x08) = at<uint64_t>(src, 0x00);
+        at<uint32_t>(src, 0x00) = best_code ? (best_code << 8) | dev_slot : at<uint32_t>(src, 0x00);
+        at<float>(src, 0x04) = best;
+        if (std::fabs(best) > 0.5f)
+            ++active;
+    }
+    s.bound = bound_values;
+    if (active != s.last_active) {
+        s.last_active = active;
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "user slot %u: %u control value(s) active (device slot %u)",
+                      user_slot, active, dev_slot);
+        log(VISE_LOG_INFO, buf);
+    }
+}
+
+bool GamePlayerInput::promote(void* ped) noexcept
+{
+    const uint32_t ecs = at<uint32_t>(ped, 0x9C);
+    auto describe = [&](const char* when) {
+        auto* got = reinterpret_cast<C12Fn>(base_ + kGetC33)(ecs);
+        auto* pool = *reinterpret_cast<uint8_t**>(base_ + kC33Pool);
+        long long idx = -1;
+        if (got && pool)
+            idx = (got - at<uint8_t*>(pool, 0x00)) / static_cast<long long>(at<uint32_t>(pool, 0x08));
+        char b[160];
+        std::snprintf(b, sizeof b, "promote: %s: ECS C33=%s pool index=%lld +0x08 ped=%s +0x10C0=%s",
+                      when, got ? "set" : "null", idx,
+                      got ? (at<void*>(got, 0x08) == ped ? "this" : at<void*>(got, 0x08) ? "other" : "null") : "-",
+                      got ? (at<void*>(got, 0x10C0) ? "set" : "null") : "-");
+        log(VISE_LOG_INFO, b);
+    };
+    describe("before");
+    auto* c12 = reinterpret_cast<C12Fn>(base_ + kC12)(ecs);
+    if (!c12) {
+        log(VISE_LOG_WARN, "promote: ped has no C12");
+        return false;
+    }
+    void* comp = at<void*>(c12, 0x80);
+    if (comp) {
+        reinterpret_cast<VoidPtrFn>(base_ + kAttachC33)(ped);
+        log(VISE_LOG_INFO, "promote: ped already had a player control component; attached it");
+    } else {
+        auto* pool = *reinterpret_cast<uint8_t**>(base_ + kC33Pool);
+        if (!pool || at<uint32_t>(pool, 0x10) >= at<uint32_t>(pool, 0x0C)) {
+            log(VISE_LOG_WARN, "promote: player control component pool is full");
+            return false;
+        }
+        // Pop a slot exactly as the player factory does (0x024A6520).
+        auto* head = reinterpret_cast<volatile long long*>(pool + 0x20);
+        auto* next = at<uint32_t*>(pool, 0x28);
+        uint32_t idx = 0;
+        for (;;) {
+            const long long old = *head;
+            idx = static_cast<uint32_t>(old);
+            if (idx == 0x1FFFE) {
+                log(VISE_LOG_WARN, "promote: pool free list empty");
+                return false;
+            }
+            const long long neu = static_cast<long long>(
+                (static_cast<uint64_t>(old) & 0xFFFFFFFF00000000ull) | (next[idx] & 0x1FFFFu));
+            if (InterlockedCompareExchange64(head, neu, old) == old)
+                break;
+        }
+        InterlockedIncrement(reinterpret_cast<volatile long*>(pool + 0x10));
+        next[idx] |= at<uint32_t>(pool, 0x30);
+        comp = at<uint8_t*>(pool, 0x00) + static_cast<std::size_t>(at<uint32_t>(pool, 0x08)) * idx;
+        if (at<void*>(pool, 0x18))
+            reinterpret_cast<VoidPtrPtrFn>(base_ + kPoolHook)(pool, comp);
+        reinterpret_cast<VoidPtrFn>(base_ + kC33Ctor)(comp);
+        void* ctx = reinterpret_cast<CtxFn>(base_ + kC33SubCtx)();
+        reinterpret_cast<VoidPtrPtrFn>(base_ + kC33SubInit)(static_cast<uint8_t*>(comp) + 0xA0, ctx);
+        // EXPERIMENT: a fresh C33 lacks the pointer at +0x10C0 that player-ped
+        // init fills (player tasks read [+0x10C0]+0x20+0x630). Share the local
+        // player's (pool slot 0) until we know how to make one.
+        auto* first = at<uint8_t*>(pool, 0x00);
+        void* shared = at<void*>(first, 0x10C0);
+        char sbuf[128];
+        std::snprintf(sbuf, sizeof sbuf, "promote: slot 0 component ped=%s +0x10C0=%s",
+                      at<void*>(first, 0x08) ? "set" : "null", shared ? "set" : "null");
+        log(VISE_LOG_INFO, sbuf);
+        at<void*>(c12, 0x80) = comp;
+        reinterpret_cast<VoidPtrPtrFn>(base_ + kEnsureC33)(ped, comp);
+        // The attach clears +0x10C0, so set it afterwards.
+        if (shared && first != comp && !at<void*>(comp, 0x10C0))
+            at<void*>(comp, 0x10C0) = shared;
+        log(VISE_LOG_INFO, "promote: gave the ped its own player control component (pool slot " +
+                               std::to_string(idx) + ")");
+    }
+    describe("after attach");
+    reinterpret_cast<SetBitFn>(base_ + kSetPlayerBit)(c12, true);
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "promote: player bit set (C12+0x2B = 0x%02X)", c12[0x2B]);
+    log(VISE_LOG_INFO, buf);
+    return true;
+}
+
+void GamePlayerInput::demote(void* ped) noexcept
+{
+    // The component stays attached; only the player bit goes.
+    if (auto* c12 = reinterpret_cast<C12Fn>(base_ + kC12)(at<uint32_t>(ped, 0x9C))) {
+        reinterpret_cast<SetBitFn>(base_ + kSetPlayerBit)(c12, false);
+        log(VISE_LOG_INFO, "demote: player bit cleared");
+    }
 }
 
 void GamePlayerInput::tick() noexcept
@@ -330,6 +555,12 @@ void GamePlayerInput::tick() noexcept
     for (uint32_t i = 1; i < max_user_slots; ++i) {
         if (!wanted[i].lo && !wanted[i].hi) {
             live_[i].ped.store(nullptr, std::memory_order_release);
+            if (promoted_[i]) {
+                // Only if the handle still names the same ped (it may be gone).
+                if (resolve_ped(promoted_handle_[i]) == promoted_[i])
+                    demote(promoted_[i]);
+                promoted_[i] = nullptr;
+            }
             continue;
         }
         Shadow& s = shadows_[i];
@@ -344,7 +575,46 @@ void GamePlayerInput::tick() noexcept
             continue;
         fill_shadow(s, i);
         live_[i].control.store(s.control, std::memory_order_release);
-        live_[i].ped.store(resolve_ped(wanted[i]), std::memory_order_release);
+        void* ped = resolve_ped(wanted[i]);
+        if (ped && ped != promoted_[i]) {
+            // A previous ped for this slot is gone or replaced: leave it alone.
+            promoted_[i] = promote(ped) ? ped : nullptr;
+            promoted_handle_[i] = wanted[i];
+        }
+        live_[i].ped.store(ped, std::memory_order_release);
+        if ((ped != nullptr) != resolved_[i]) {
+            resolved_[i] = ped != nullptr;
+            log(VISE_LOG_INFO, "user slot " + std::to_string(i) +
+                                   (ped ? ": routed ped resolved" : ": routed ped not found"));
+        }
+    }
+    if (ticks_ % 600 == 0) {
+        for (uint32_t i = 1; i < max_user_slots; ++i) {
+            if (!wanted[i].lo && !wanted[i].hi)
+                continue;
+            const Shadow& s = shadows_[i];
+            const auto padb = base_ + 0x09AB1CE0 + i * 0x4B0;
+            char buf[256];
+            std::snprintf(buf, sizeof buf,
+                          "status slot %u: shadow=%s values=%u bound=%u dev_slot=%u pad=%s "
+                          "ped=%s promoted=%s asked=%llu refused=%llu hits=%llu",
+                          i, s.control ? "yes" : "no", s.values, s.bound, s.dev_slot,
+                          !s.pad ? "null" : reinterpret_cast<uintptr_t>(s.pad) == padb ? "PadB" : "other",
+                          live_[i].ped.load() ? "resolved" : "null",
+                          promoted_[i] ? "yes" : "no",
+                          static_cast<unsigned long long>(asked_.load()),
+                          static_cast<unsigned long long>(refused_.load()),
+                          static_cast<unsigned long long>(routed_hits_.load()));
+            log(VISE_LOG_INFO, buf);
+        }
+    }
+    if (++ticks_ % 300 == 0) {
+        const uint64_t hits = routed_hits_.load(std::memory_order_relaxed);
+        if (hits != logged_hits_) {
+            log(VISE_LOG_INFO, "lookup gave a shadow control " + std::to_string(hits - logged_hits_) +
+                                   " time(s) in the last 300 ticks");
+            logged_hits_ = hits;
+        }
     }
 }
 

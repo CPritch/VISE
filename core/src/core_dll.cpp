@@ -113,6 +113,8 @@ struct LiveScriptBridge {
     // VISE::_SET_TEXT_LABEL's state when it is offered: its words are put back
     // after each tick. Set and cleared with `core`, under g_core_dispatch_mutex.
     vise::core::TextLabelsNative* text_labels = nullptr;
+    // ABI 1.3 player_input, ticked before plugins. Set and cleared with `core`.
+    vise::core::GamePlayerInput* player_input = nullptr;
     uint64_t image_base = 0u;
     uint32_t image_size = 0u;
     vise::core::ScriptTickScheduler scheduler{};
@@ -1794,6 +1796,8 @@ void script_tick_detour(void* script_thread)
                             try {
                                 std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                                 if (g_script_bridge.active.load(std::memory_order_acquire) && g_script_bridge.core) {
+                                    if (g_script_bridge.player_input)
+                                        g_script_bridge.player_input->tick();
                                     (void)g_script_bridge.core->dispatch(dt_seconds);
                                     vise::core::game_ui_game_thread_tick(g_game_ui);
                                     // Game text labels a script gave words: point them
@@ -4269,6 +4273,7 @@ private:
                 g_script_bridge.active.store(false, std::memory_order_relaxed);
                 g_script_bridge.core = &core;
                 g_script_bridge.text_labels = text_labels_offered ? &text_labels_state : nullptr;
+                g_script_bridge.player_input = core.player_input_enabled() ? &player_input : nullptr;
                 g_script_bridge.image_base = matched_base;
                 g_script_bridge.image_size = match->identity.image_size;
                 g_script_bridge.scheduler.reset(tick_interval);
@@ -4333,6 +4338,7 @@ private:
                 } else {
                     g_script_bridge.core = nullptr;
                     g_script_bridge.text_labels = nullptr;
+                    g_script_bridge.player_input = nullptr;
                     log(VISE_LOG_WARN,
                         "script-thread inline hook skipped (" + hook_error +
                             "); using worker tick loop");
@@ -4411,6 +4417,7 @@ private:
                     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                     g_script_bridge.core = nullptr;
                     g_script_bridge.text_labels = nullptr;
+                    g_script_bridge.player_input = nullptr;
                 }
                 // original_interp stays: a thread already in the detour still calls it.
                 total_ticks = g_script_bridge.total_ticks.load(std::memory_order_relaxed);
@@ -4473,6 +4480,7 @@ private:
                 std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                 g_script_bridge.core = nullptr;
                 g_script_bridge.text_labels = nullptr;
+                    g_script_bridge.player_input = nullptr;
             }
             log(VISE_LOG_ERROR, "unexpected exception in vise_core worker thread");
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
