@@ -77,6 +77,7 @@ private:
     // component) and the C12 player bit. Returns false if it could not.
     bool promote(void* ped) noexcept;
     void demote(void* ped) noexcept;
+    bool ensure_player_task(void* ped) noexcept;
     void log(vise_log_level_t level, const std::string& line) const;
 
     uintptr_t base_ = 0;
@@ -108,6 +109,8 @@ private:
     std::array<vise_entity_handle_v1, max_user_slots> promoted_handle_{};
     uint64_t logged_hits_ = 0;
     uint32_t ticks_ = 0;
+    uint32_t task_posts_ = 0;
+    uint64_t last_mask_[2] = {};
     std::array<bool, max_user_slots> resolved_{};
     JumpHook hook_;
     JumpHook pool_hook_;

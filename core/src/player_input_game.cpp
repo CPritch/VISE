@@ -49,6 +49,15 @@ constexpr uintptr_t kC33SubCtx = 0x00388470;      // ctx*()
 constexpr uintptr_t kEnsureC33 = 0x05A87A70;      // void(ped*, c33*), no-op if it has one
 constexpr uintptr_t kAttachC33 = 0x040FC2B0;      // void(ped*): attach C12+0x80 if set
 constexpr uintptr_t kSetPlayerBit = 0x00B4AF80;   // void(C12*, bool): C12+0x2B bit 0x02
+constexpr uintptr_t kIsPlayer = 0x04DA28F0;       // bool(u32 ecs)
+constexpr uintptr_t kGetC46 = 0x04DA10F0;         // task component; +0x120 is the running set
+constexpr uintptr_t kTaskRunning = 0x04E92640;    // int(set*, task id), -1 if not running
+constexpr uintptr_t kGetC2E = 0x04DD79F0;         // task request queue component
+constexpr uintptr_t kBuildRequest = 0x00F20BB0;   // (req*, type, param, 0)
+constexpr uintptr_t kPostRequest = 0x00F20540;    // (C2E*, out*, req*)
+constexpr uintptr_t kRequestDtor = 0x00A2ABA0;    // (req*)
+constexpr uint32_t kOnFootTask = 0xE;
+constexpr int kOnFootRequest = 0x19;
 constexpr uintptr_t kGetC33 = 0x04DA6540;         // C33*(u32 ecs handle) via the ECS table
 constexpr uintptr_t kPoolSize = 0x050CEF40;       // u32(cfg table*, count, hash, default)
 constexpr uintptr_t kNewPlayerPed = 0x0A951B2C;   // u32 written by the player attach path
@@ -105,6 +114,13 @@ constexpr Expected kExpected[] = {
     {kLocalOnlyUpdate, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53}, 12},
     {kSetPedRef, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83}, 12},
     {kGetC33, {0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00}, 12},
+    {kIsPlayer, {0x81, 0xE1, 0xFF, 0xFF, 0x01, 0x00, 0x81, 0xF9, 0xFF, 0xFF, 0x01, 0x00}, 12},
+    {kGetC46, {0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00}, 12},
+    {kTaskRunning, {0x56, 0x48, 0x8B, 0x41, 0x70, 0x48, 0x0F, 0xA3, 0xD0, 0x72, 0x07, 0xB8}, 12},
+    {kGetC2E, {0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00}, 12},
+    {kBuildRequest, {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40, 0xC5, 0xF8}, 12},
+    {kPostRequest, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xD7, 0x41, 0x8A, 0x90}, 12},
+    {kRequestDtor, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x05, 0xAA, 0x18}, 12},
     // The whole function: it is replaced, not trampolined.
     {kPoolSize, {0x85, 0xD2, 0x74, 0x2A, 0x41, 0x89, 0xD2, 0x44, 0x89, 0xC0, 0x31, 0xD2, 0x41, 0xF7, 0xF2, 0x48}, 16},
 };
@@ -496,6 +512,9 @@ void GamePlayerInput::fill_shadow(Shadow& s, uint32_t user_slot) noexcept
     s.dev_slot = dev_slot;
     uint32_t bound_values = 0;
 
+    // PC's own value table, same layout as S's (S is rebuilt when it changes).
+    auto* pc_table = at<uint8_t*>(reinterpret_cast<uint8_t*>(base_ + kPlayerControl), 0x308);
+
     // Each value's own trigger list is the static binding table (0x001D67C0).
     // The trigger objects are PC's; they are only read here.
     uint32_t active = 0;
@@ -504,6 +523,10 @@ void GamePlayerInput::fill_shadow(Shadow& s, uint32_t user_slot) noexcept
         const uint32_t ntrig = at<uint32_t>(e, 0x04);
         auto** trig = at<uint8_t**>(e, 0x08);
         auto* src = at<uint8_t*>(e, 0xD8);
+        // The game enables and disables values on PC as contexts change (bit
+        // 0x02 of +0x158; readers return zero when it is clear). Follow it.
+        if (pc_table)
+            at<uint8_t>(e, 0x158) = at<uint8_t>(pc_table + h * kValueEntry, 0x158);
         if (!trig || !src || at<uint32_t>(e, 0xD4) == 0)
             continue;
         bool bound = false;
@@ -566,8 +589,10 @@ void GamePlayerInput::fill_shadow(Shadow& s, uint32_t user_slot) noexcept
             mv += m;
         }
         char buf[512];
-        std::snprintf(buf, sizeof buf, "user slot %u: %u control value(s) active (device slot %u) move:%s",
-                      user_slot, active, dev_slot, mv.c_str());
+        SYSTEMTIME t{};
+        GetLocalTime(&t);
+        std::snprintf(buf, sizeof buf, "%02u:%02u:%02u.%03u user slot %u: %u control value(s) active (device slot %u) move:%s",
+                      t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, user_slot, active, dev_slot, mv.c_str());
         log(VISE_LOG_INFO, buf);
     }
 }
@@ -610,6 +635,33 @@ bool GamePlayerInput::pools_have_room(std::string& why) const noexcept
             ok = false;
     }
     return ok;
+}
+
+// Mirrors the game's own poster (0x03A48FA0): if the ped is a player and its
+// on-foot player task is not running, queue a request for it. Without this
+// the ambient brain re-tasks a promoted ped and nothing reads its control.
+bool GamePlayerInput::ensure_player_task(void* ped) noexcept
+{
+    const uint32_t ecs = at<uint32_t>(ped, 0x9C);
+    if (!reinterpret_cast<bool (*)(uint32_t)>(base_ + kIsPlayer)(ecs))
+        return false;
+    auto* c46 = reinterpret_cast<C12Fn>(base_ + kGetC46)(ecs);
+    if (!c46)
+        return false;
+    if (reinterpret_cast<int (*)(void*, uint32_t)>(base_ + kTaskRunning)(c46 + 0x120, kOnFootTask) != -1)
+        return false;
+    auto* c2e = reinterpret_cast<C12Fn>(base_ + kGetC2E)(ecs);
+    if (!c2e)
+        return false;
+    // The game's frame gives the request 0x360 bytes and the result 0x90.
+    alignas(16) uint8_t req[0x400];
+    alignas(16) uint8_t out[0x100];
+    std::memset(req, 0, sizeof req);
+    std::memset(out, 0, sizeof out);
+    reinterpret_cast<void (*)(void*, int, int, int)>(base_ + kBuildRequest)(req, kOnFootRequest, -1, 0);
+    reinterpret_cast<void (*)(void*, void*, void*)>(base_ + kPostRequest)(c2e, out, req);
+    reinterpret_cast<void (*)(void*)>(base_ + kRequestDtor)(req);
+    return true;
 }
 
 bool GamePlayerInput::promote(void* ped) noexcept
@@ -759,6 +811,12 @@ void GamePlayerInput::tick() noexcept
             promoted_handle_[i] = wanted[i];
         }
         live_[i].ped.store(ped, std::memory_order_release);
+        if (ped && ped == promoted_[i] && ticks_ % 30 == 0 && ensure_player_task(ped)) {
+            ++task_posts_;
+            if (task_posts_ <= 5 || task_posts_ % 50 == 0)
+                log(VISE_LOG_INFO, "user slot " + std::to_string(i) +
+                                       ": queued on-foot player task (post " + std::to_string(task_posts_) + ")");
+        }
         if ((ped != nullptr) != resolved_[i]) {
             resolved_[i] = ped != nullptr;
             log(VISE_LOG_INFO, "user slot " + std::to_string(i) +
@@ -798,6 +856,28 @@ void GamePlayerInput::tick() noexcept
             line += b;
         }
         log(VISE_LOG_INFO, line);
+    }
+    if (ticks_ % 15 == 0) {
+        // Diagnostic: running-task masks (bit = task id) of slot 1's ped and the local player.
+        auto mask_of = [&](void* p) -> uint64_t {
+            if (!p)
+                return 0;
+            auto* c46 = reinterpret_cast<C12Fn>(base_ + kGetC46)(at<uint32_t>(p, 0x9C));
+            return c46 ? at<uint64_t>(c46 + 0x120, 0x70) : 0;
+        };
+        const uint64_t lm = mask_of(promoted_[1]);
+        const uint64_t jm = mask_of(at<void*>(reinterpret_cast<void*>(base_ + 0x0AB56E38), 0));
+        if (promoted_[1] && (lm != last_mask_[0] || jm != last_mask_[1])) {
+            last_mask_[0] = lm;
+            last_mask_[1] = jm;
+            SYSTEMTIME t{};
+            GetLocalTime(&t);
+            char b[160];
+            std::snprintf(b, sizeof b, "%02u:%02u:%02u.%03u running tasks: routed=%016llX local=%016llX",
+                          t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+                          static_cast<unsigned long long>(lm), static_cast<unsigned long long>(jm));
+            log(VISE_LOG_INFO, b);
+        }
     }
     if (ticks_ % 60 == 0) {
         const uint64_t n = onfoot_asked_.load(std::memory_order_relaxed);
