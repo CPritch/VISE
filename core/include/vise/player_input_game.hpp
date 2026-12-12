@@ -96,6 +96,11 @@ private:
     std::array<Shadow, max_user_slots> shadows_{};
     std::atomic<uint64_t> routed_hits_{0};
     std::atomic<uint64_t> asked_{0};
+    // Who asks for a routed ped's control (diagnostic): return RVAs and counts.
+    static constexpr std::size_t kCallers = 96;
+    std::array<std::atomic<uintptr_t>, kCallers> caller_rva_{};
+    std::array<std::atomic<uint32_t>, kCallers> caller_count_{};
+    bool callers_logged_ = false;
     std::atomic<uint64_t> refused_{0};
     std::array<void*, max_user_slots> promoted_{};
     std::array<vise_entity_handle_v1, max_user_slots> promoted_handle_{};
@@ -103,6 +108,14 @@ private:
     uint32_t ticks_ = 0;
     std::array<bool, max_user_slots> resolved_{};
     JumpHook hook_;
+    JumpHook pool_hook_;
+    // Local-player-only systems that run from each player ped's update job;
+    // a second player ped would run them concurrently (double free).
+    JumpHook local_only_hook_;
+    std::atomic<void*> local_only_original_{nullptr};
+    static void local_only_detour(void* ped);
+    static uint32_t pool_size_detour(void* table, uint32_t count, uint32_t hash, uint32_t def);
+    bool pools_have_room(std::string& why) const noexcept;
     std::atomic<void*> original_{nullptr};
 
     static std::atomic<GamePlayerInput*> instance_;

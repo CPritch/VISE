@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <intrin.h>
 #include <malloc.h>
 
 namespace vise::core {
@@ -49,6 +50,26 @@ constexpr uintptr_t kEnsureC33 = 0x05A87A70;      // void(ped*, c33*), no-op if 
 constexpr uintptr_t kAttachC33 = 0x040FC2B0;      // void(ped*): attach C12+0x80 if set
 constexpr uintptr_t kSetPlayerBit = 0x00B4AF80;   // void(C12*, bool): C12+0x2B bit 0x02
 constexpr uintptr_t kGetC33 = 0x04DA6540;         // C33*(u32 ecs handle) via the ECS table
+constexpr uintptr_t kPoolSize = 0x050CEF40;       // u32(cfg table*, count, hash, default)
+constexpr uintptr_t kNewPlayerPed = 0x0A951B2C;   // u32 written by the player attach path
+constexpr uintptr_t kLocalOnlyUpdate = 0x00C81710; // void(ped*): local player proximity system + prune
+constexpr uintptr_t kLocalPlayerPed = 0x0AB56E38;  // CPed* g_LocalPlayerPed
+constexpr std::size_t kLocalOnlyMove = 6;          // push r15; push r14; push r13
+constexpr uintptr_t kPlayerPedRef = 0x0A02DFC8;   // global ped reference, ped* at +8
+constexpr uintptr_t kSetPedRef = 0x050BC1B0;      // void(ref*, ped*)
+
+// Per-player sub-object pools filled when a C33 attaches to a player ped
+// (docs/re/second-player-ped.md), with their pool-size config hashes.
+struct SubPool {
+    uintptr_t global;
+    uint32_t hash;
+};
+constexpr SubPool kSubPools[] = {
+    {0x099AAA18, 0x63D8F1E2}, {0x099AAA28, 0xCD37870A}, {0x099AAA40, 0x8000FACE},
+    {0x099AAC80, 0xCB21697A}, {0x099AAA70, 0xB8DB172F}, {0x099AAA78, 0x79714074},
+    {0x099AAAA8, 0x8F506D23}, {0x092DEBA0, 0x856CB1E6},
+};
+constexpr uint32_t kPlayerPools = 2;  // room for Jason and one partner
 
 constexpr uintptr_t kPlayerControl = 0x0AB778D0;
 constexpr std::size_t kControlSize = 0x38C0;
@@ -81,6 +102,11 @@ constexpr Expected kExpected[] = {
     {kEnsureC33, {0x44, 0x8B, 0x81, 0x9C, 0x00, 0x00, 0x00, 0x49, 0x89, 0xD1}, 10},
     {kAttachC33, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x8B, 0x89, 0x9C, 0x00}, 12},
     {kSetPlayerBit, {0x8A, 0x41, 0x2B, 0xA8, 0x02, 0x41, 0x0F, 0x94, 0xC0, 0x41, 0x30, 0xD0}, 12},
+    {kLocalOnlyUpdate, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53}, 12},
+    {kSetPedRef, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83}, 12},
+    {kGetC33, {0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00}, 12},
+    // The whole function: it is replaced, not trampolined.
+    {kPoolSize, {0x85, 0xD2, 0x74, 0x2A, 0x41, 0x89, 0xD2, 0x44, 0x89, 0xC0, 0x31, 0xD2, 0x41, 0xF7, 0xF2, 0x48}, 16},
 };
 
 // Gamepad input codes (docs/re/handles-bindings.md): 0x3000 + k is button bit
@@ -191,6 +217,23 @@ bool GamePlayerInput::start(uintptr_t image_base, uint64_t image_size, LogFn log
     }
     base_ = image_base;
     started_ = true;
+    {
+        std::string err;
+        const Expected* pe = nullptr;
+        for (const auto& x : kExpected)
+            if (x.rva == kPoolSize)
+                pe = &x;
+        const auto& e = *pe;
+        if (pool_hook_.install(reinterpret_cast<void*>(base_ + kPoolSize),
+                               reinterpret_cast<void*>(&pool_size_detour),
+                               std::span<const uint8_t>(e.bytes.data(), e.len), 0, std::nullopt, &err))
+            this->log(VISE_LOG_INFO, "pool size hook on (player pools sized for 2)");
+        else
+            this->log(VISE_LOG_WARN, "pool size hook failed: " + err);
+        std::string why;
+        this->log(VISE_LOG_INFO, pools_have_room(why) ? "player pools have room now"
+                                                       : "player pools at start: " + why);
+    }
     this->log(VISE_LOG_INFO, "offered (assign_pad, route_ped)");
     return true;
 }
@@ -205,6 +248,10 @@ void GamePlayerInput::stop() noexcept
     }
     if (hook_.installed() && !hook_.uninstall())
         log(VISE_LOG_WARN, "hook could not be removed; routes stay off");
+    if (pool_hook_.installed())
+        (void)pool_hook_.uninstall();
+    if (local_only_hook_.installed())
+        (void)local_only_hook_.uninstall();
     // Shadows are leaked on purpose: a game thread may still hold one.
     started_ = false;
     GamePlayerInput* self = this;
@@ -287,13 +334,44 @@ void GamePlayerInput::release(const void* owner) noexcept
         log(VISE_LOG_INFO, "released " + std::to_string(removed) + " route(s)");
 }
 
+void GamePlayerInput::local_only_detour(void* ped)
+{
+    auto* self = instance_.load(std::memory_order_acquire);
+    if (!self)
+        return;
+    const auto original = reinterpret_cast<VoidPtrFn>(
+        self->local_only_original_.load(std::memory_order_acquire));
+    // Only the local player drives it, as in the unmodded game.
+    if (!original || ped != *reinterpret_cast<void**>(self->base_ + kLocalPlayerPed))
+        return;
+    original(ped);
+}
+
 bool GamePlayerInput::install_hook() noexcept
 {
-    const auto* expected = kExpected[5].bytes.data();
+    if (!local_only_hook_.installed()) {
+        std::string err;
+        const Expected* e = nullptr;
+        for (const auto& x : kExpected)
+            if (x.rva == kLocalOnlyUpdate)
+                e = &x;
+        if (!local_only_hook_.install(reinterpret_cast<void*>(base_ + kLocalOnlyUpdate),
+                                      reinterpret_cast<void*>(&local_only_detour),
+                                      std::span<const uint8_t>(e->bytes.data(), e->len), kLocalOnlyMove,
+                                      std::nullopt, &err, &local_only_original_)) {
+            log(VISE_LOG_ERROR, "local-only system hook failed: " + err);
+            return false;
+        }
+    }
+    const Expected* lookup = nullptr;
+    for (const auto& x : kExpected)
+        if (x.rva == kControlForPed)
+            lookup = &x;
+    const auto* expected = lookup->bytes.data();
     std::string err;
     if (!hook_.install(reinterpret_cast<void*>(base_ + kControlForPed),
                        reinterpret_cast<void*>(&control_for_ped_detour),
-                       std::span<const uint8_t>(expected, kExpected[5].len), kControlForPedMove,
+                       std::span<const uint8_t>(expected, lookup->len), kControlForPedMove,
                        std::nullopt, &err, &original_)) {
         log(VISE_LOG_ERROR, "hook install failed: " + err);
         return false;
@@ -312,6 +390,18 @@ void* GamePlayerInput::control_for_ped_detour(void* ped, bool check_disabled)
             if (self->live_[i].ped.load(std::memory_order_acquire) != ped)
                 continue;
             self->asked_.fetch_add(1, std::memory_order_relaxed);
+            {
+                const uintptr_t rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - self->base_;
+                for (std::size_t k = 0; k < kCallers; ++k) {
+                    uintptr_t cur = self->caller_rva_[k].load(std::memory_order_relaxed);
+                    if (cur == 0 && self->caller_rva_[k].compare_exchange_strong(cur, rva))
+                        cur = rva;
+                    if (cur == rva) {
+                        self->caller_count_[k].fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
             void* shadow = self->live_[i].control.load(std::memory_order_acquire);
             // Keep the game's own checks (player bits, C33, global input block):
             // route only when it would have given this ped a control at all.
@@ -350,17 +440,24 @@ bool GamePlayerInput::build_shadow(Shadow& s) noexcept
     std::memcpy(control, pc, kControlSize);
     reset_lock(control + 0x268);
     reset_lock(control + 0x2C8);
+    // PC's event queue (mapper+0x26B0): S must not share the buffer.
+    at<void*>(control, 0x2970) = nullptr;
+    at<uint16_t>(control, 0x2978) = 0;
+    at<uint16_t>(control, 0x297A) = 0;
     std::memcpy(table, pc_table, n * kValueEntry);
     std::vector<void*> owned;
     for (uint32_t i = 0; i < n; ++i) {
         uint8_t* e = table + i * kValueEntry;
         const uint32_t cnt = at<uint32_t>(e, 0xD4);
         void* src = at<void*>(e, 0xD8);
-        if (cnt && src) {
-            void* own = std::malloc(cnt * kSourceEntry);
+        {
+            // Every entry gets its own source array, so no write can land in PC's.
+            const uint32_t alloc = cnt ? cnt : 1;
+            void* own = std::calloc(alloc, kSourceEntry);
             if (!own)
                 return false;  // leaks the partial build; out of memory anyway
-            std::memcpy(own, src, cnt * kSourceEntry);
+            if (cnt && src)
+                std::memcpy(own, src, cnt * kSourceEntry);
             for (uint32_t k = 0; k < cnt; ++k) {
                 // Start idle: nothing P1 held at copy time carries over.
                 at<float>(own, k * kSourceEntry + 0x04) = 0.0f;
@@ -370,6 +467,7 @@ bool GamePlayerInput::build_shadow(Shadow& s) noexcept
             at<void*>(e, 0xD8) = own;
         }
         at<uint32_t>(e, 0x34) = 0;  // no on-change delegates into game systems
+        at<void*>(e, 0x38) = nullptr;  // and no shared delegate array to grow
     }
     at<uint8_t*>(control, 0x308) = table;
     // Old shadows are leaked, never freed: a game thread may still hold one.
@@ -451,6 +549,46 @@ void GamePlayerInput::fill_shadow(Shadow& s, uint32_t user_slot) noexcept
     }
 }
 
+uint32_t GamePlayerInput::pool_size_detour(void* table, uint32_t count, uint32_t hash, uint32_t def)
+{
+    // Same lookup as the original: buckets of {u32 hash, u32 value, next*}.
+    uint32_t value = def;
+    if (count) {
+        auto* node = static_cast<uint8_t**>(table)[hash % count];
+        while (node) {
+            if (*reinterpret_cast<uint32_t*>(node) == hash) {
+                const uint32_t v = *reinterpret_cast<uint32_t*>(node + 4);
+                if (v != 0xFFFFFFFFu)
+                    value = v;
+                break;
+            }
+            node = *reinterpret_cast<uint8_t**>(node + 8);
+        }
+    }
+    for (const auto& p : kSubPools) {
+        if (p.hash == hash && value < kPlayerPools)
+            return kPlayerPools;
+    }
+    return value;
+}
+
+bool GamePlayerInput::pools_have_room(std::string& why) const noexcept
+{
+    bool ok = true;
+    why.clear();
+    for (const auto& p : kSubPools) {
+        auto* pool = *reinterpret_cast<uint8_t**>(base_ + p.global);
+        const uint32_t cap = pool ? at<uint32_t>(pool, 0x0C) : 0;
+        const uint32_t used = pool ? at<uint32_t>(pool, 0x10) : 0;
+        char b[48];
+        std::snprintf(b, sizeof b, "%s%u/%u", why.empty() ? "used/cap " : " ", used, cap);
+        why += b;
+        if (!pool || used >= cap)
+            ok = false;
+    }
+    return ok;
+}
+
 bool GamePlayerInput::promote(void* ped) noexcept
 {
     const uint32_t ecs = at<uint32_t>(ped, 0x9C);
@@ -478,6 +616,11 @@ bool GamePlayerInput::promote(void* ped) noexcept
         reinterpret_cast<VoidPtrFn>(base_ + kAttachC33)(ped);
         log(VISE_LOG_INFO, "promote: ped already had a player control component; attached it");
     } else {
+        std::string why;
+        if (!pools_have_room(why)) {
+            log(VISE_LOG_WARN, "promote: refused, " + why);
+            return false;
+        }
         auto* pool = *reinterpret_cast<uint8_t**>(base_ + kC33Pool);
         if (!pool || at<uint32_t>(pool, 0x10) >= at<uint32_t>(pool, 0x0C)) {
             log(VISE_LOG_WARN, "promote: player control component pool is full");
@@ -507,20 +650,31 @@ bool GamePlayerInput::promote(void* ped) noexcept
         reinterpret_cast<VoidPtrFn>(base_ + kC33Ctor)(comp);
         void* ctx = reinterpret_cast<CtxFn>(base_ + kC33SubCtx)();
         reinterpret_cast<VoidPtrPtrFn>(base_ + kC33SubInit)(static_cast<uint8_t*>(comp) + 0xA0, ctx);
-        // EXPERIMENT: a fresh C33 lacks the pointer at +0x10C0 that player-ped
-        // init fills (player tasks read [+0x10C0]+0x20+0x630). Share the local
-        // player's (pool slot 0) until we know how to make one.
-        auto* first = at<uint8_t*>(pool, 0x00);
-        void* shared = at<void*>(first, 0x10C0);
-        char sbuf[128];
-        std::snprintf(sbuf, sizeof sbuf, "promote: slot 0 component ped=%s +0x10C0=%s",
-                      at<void*>(first, 0x08) ? "set" : "null", shared ? "set" : "null");
-        log(VISE_LOG_INFO, sbuf);
+        // Player bit first: the attach builds the per-player sub-objects only
+        // for a ped that is already a player (0x0576BA30).
         at<void*>(c12, 0x80) = comp;
+        reinterpret_cast<SetBitFn>(base_ + kSetPlayerBit)(c12, true);
+        const uint32_t saved = *reinterpret_cast<uint32_t*>(base_ + kNewPlayerPed);
+        void* ref_ped = *reinterpret_cast<void**>(base_ + kPlayerPedRef + 8);
         reinterpret_cast<VoidPtrPtrFn>(base_ + kEnsureC33)(ped, comp);
-        // The attach clears +0x10C0, so set it afterwards.
-        if (shared && first != comp && !at<void*>(comp, 0x10C0))
-            at<void*>(comp, 0x10C0) = shared;
+        *reinterpret_cast<uint32_t*>(base_ + kNewPlayerPed) = saved;
+        // The attach's player branch points the global player ped reference at
+        // the new ped (0x050BC1B0); hand it back to the local player.
+        if (ref_ped && *reinterpret_cast<void**>(base_ + kPlayerPedRef + 8) != ref_ped) {
+            reinterpret_cast<VoidPtrPtrFn>(base_ + kSetPedRef)(
+                reinterpret_cast<void*>(base_ + kPlayerPedRef), ref_ped);
+            log(VISE_LOG_INFO, "promote: player ped reference handed back to the local player");
+        }
+        auto* c = static_cast<uint8_t*>(comp);
+        int missing = 0;
+        for (std::size_t off = 0x10B0; off <= 0x10E8; off += 8)
+            missing += at<void*>(c, off) ? 0 : 1;
+        missing += at<void*>(c, 0x1130) ? 0 : 1;
+        void* sub3 = at<void*>(c, 0x10C0);
+        char mbuf[128];
+        std::snprintf(mbuf, sizeof mbuf, "promote: attach built %d of 9 player sub-objects; +0x10C0 owner %s",
+                      9 - missing, sub3 ? (at<void*>(sub3, 0x08) == ped ? "is this ped" : "is another ped") : "-");
+        log(VISE_LOG_INFO, mbuf);
         log(VISE_LOG_INFO, "promote: gave the ped its own player control component (pool slot " +
                                std::to_string(idx) + ")");
     }
@@ -607,6 +761,20 @@ void GamePlayerInput::tick() noexcept
                           static_cast<unsigned long long>(routed_hits_.load()));
             log(VISE_LOG_INFO, buf);
         }
+    }
+    if (ticks_ == 3000 && !callers_logged_) {
+        callers_logged_ = true;
+        std::string line = "callers asking for a routed ped's control (rva:count):";
+        for (std::size_t k = 0; k < kCallers; ++k) {
+            const uintptr_t rva = caller_rva_[k].load();
+            if (!rva)
+                break;
+            char b[40];
+            std::snprintf(b, sizeof b, " %08llX:%u", static_cast<unsigned long long>(rva),
+                          caller_count_[k].load());
+            line += b;
+        }
+        log(VISE_LOG_INFO, line);
     }
     if (++ticks_ % 300 == 0) {
         const uint64_t hits = routed_hits_.load(std::memory_order_relaxed);
