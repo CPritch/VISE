@@ -111,6 +111,7 @@ private:
     uint32_t ticks_ = 0;
     uint32_t task_posts_ = 0;
     uint64_t last_mask_[2] = {};
+    uint64_t last_sig_ = 0;
     std::array<bool, max_user_slots> resolved_{};
     JumpHook hook_;
     JumpHook pool_hook_;
@@ -119,6 +120,15 @@ private:
     JumpHook local_only_hook_;
     std::atomic<void*> local_only_original_{nullptr};
     static void local_only_detour(void* ped);
+    JumpHook post_request_hook_;
+    std::atomic<void*> post_request_original_{nullptr};
+    std::atomic<uint32_t> dropped_requests_{0};
+    static void post_request_detour(void* mgr, void* out, uint8_t* req);
+    JumpHook set_task_hook_;
+    std::atomic<void*> set_task_original_{nullptr};
+    std::atomic<uint32_t> set_task_logged_{0};
+    std::array<std::atomic<uint64_t>, 64> set_task_seen_{};
+    static void set_task_detour(uint8_t* tree, uint8_t* task, uint32_t slot);
     static uint32_t pool_size_detour(void* table, uint32_t count, uint32_t hash, uint32_t def);
     bool pools_have_room(std::string& why) const noexcept;
     std::atomic<void*> original_{nullptr};

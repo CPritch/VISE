@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <intrin.h>
 #include <malloc.h>
@@ -56,6 +57,16 @@ constexpr uintptr_t kGetC2E = 0x04DD79F0;         // task request queue componen
 constexpr uintptr_t kBuildRequest = 0x00F20BB0;   // (req*, type, param, 0)
 constexpr uintptr_t kPostRequest = 0x00F20540;    // (C2E*, out*, req*)
 constexpr uintptr_t kRequestDtor = 0x00A2ABA0;    // (req*)
+constexpr uintptr_t kFreefallTag = 0x04EAD890;    // bool(ped): tag 0x7EC1E531 set (skydive/freefall)
+constexpr uintptr_t kGetC32 = 0x04E63D10;         // physics/motion component; +0x234 bit 0x10 air, 0x20 ground
+constexpr uintptr_t kPostRequestMgr = 0x00F205A0; // (mgr*, out*, req*); ped at mgr+0x30
+constexpr uintptr_t kInitRequestOut = 0x00F20690; // (out*, serial, u8)
+constexpr std::size_t kPostRequestMgrMove = 7;     // push rsi; push rdi; push rbx; sub rsp,0x20
+// Inner SetTask(tree, task, slot): both tree classes' vfunc[0x40] (0x004816D0,
+// 0x004835B0) end here.
+constexpr uintptr_t kSetTask = 0x00481720;
+constexpr std::size_t kSetTaskMove = 5;            // push r14; push rsi; push rdi; push rbx
+constexpr uint32_t kAmbientBrainTask = 0x2E;
 constexpr uint32_t kOnFootTask = 0xE;
 constexpr int kOnFootRequest = 0x19;
 constexpr uintptr_t kGetC33 = 0x04DA6540;         // C33*(u32 ecs handle) via the ECS table
@@ -121,6 +132,11 @@ constexpr Expected kExpected[] = {
     {kBuildRequest, {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40, 0xC5, 0xF8}, 12},
     {kPostRequest, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xD7, 0x41, 0x8A, 0x90}, 12},
     {kRequestDtor, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x05, 0xAA, 0x18}, 12},
+    {kFreefallTag, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x85, 0xC9, 0x74, 0x3A, 0x8B, 0x89, 0x9C, 0x00}, 14},
+    {kGetC32, {0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00}, 12},
+    {kPostRequestMgr, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD3, 0x8B, 0x91, 0x80, 0x0D}, 14},
+    {kInitRequestOut, {0xC5, 0xF8, 0x57, 0xC0, 0x48, 0x89, 0xC8, 0x4C, 0x8D, 0x0D}, 10},
+    {kSetTask, {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x18, 0x01, 0x00, 0x00}, 12},
     // The whole function: it is replaced, not trampolined.
     {kPoolSize, {0x85, 0xD2, 0x74, 0x2A, 0x41, 0x89, 0xD2, 0x44, 0x89, 0xC0, 0x31, 0xD2, 0x41, 0xF7, 0xF2, 0x48}, 16},
 };
@@ -268,6 +284,10 @@ void GamePlayerInput::stop() noexcept
         (void)pool_hook_.uninstall();
     if (local_only_hook_.installed())
         (void)local_only_hook_.uninstall();
+    if (post_request_hook_.installed())
+        (void)post_request_hook_.uninstall();
+    if (set_task_hook_.installed())
+        (void)set_task_hook_.uninstall();
     // Shadows are leaked on purpose: a game thread may still hold one.
     started_ = false;
     GamePlayerInput* self = this;
@@ -363,8 +383,129 @@ void GamePlayerInput::local_only_detour(void* ped)
     original(ped);
 }
 
+// Task requests posted to a routed ped's queue. Only the player-task request
+// (type 25) gets through; anything else (ambient brain, routine, default
+// task) would take the ped away from its player. The caller still gets a
+// valid, empty result handle, as if the request had been queued.
+void GamePlayerInput::post_request_detour(void* mgr, void* out, uint8_t* req)
+{
+    auto* self = instance_.load(std::memory_order_acquire);
+    const auto original = reinterpret_cast<void (*)(void*, void*, void*)>(
+        self ? self->post_request_original_.load(std::memory_order_acquire) : nullptr);
+    if (self && mgr && req) {
+        void* ped = *reinterpret_cast<void**>(static_cast<uint8_t*>(mgr) + 0x30);
+        const uint32_t type = *reinterpret_cast<uint32_t*>(req + 0x2F0);
+        if (ped && type != static_cast<uint32_t>(kOnFootRequest)) {
+            for (uint32_t i = 1; i < max_user_slots; ++i) {
+                if (self->live_[i].ped.load(std::memory_order_acquire) != ped)
+                    continue;
+                const uintptr_t rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - self->base_;
+                const uint32_t n = self->dropped_requests_.fetch_add(1, std::memory_order_relaxed);
+                if (n < 32) {
+                    char b[96];
+                    std::snprintf(b, sizeof b, "dropped task request type %u for user slot %u (from %08llX)",
+                                  type, i, static_cast<unsigned long long>(rva));
+                    self->log(VISE_LOG_INFO, b);
+                }
+                req[0x358] = 1;
+                reinterpret_cast<void (*)(void*, uint32_t, uint8_t)>(self->base_ + kInitRequestOut)(
+                    out, *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(mgr) + 0xD80), req[0x35A]);
+                return;
+            }
+        }
+    }
+    if (original)
+        original(mgr, out, req);
+}
+
+// Tasks set straight into a routed ped's task trees (not through the request
+// queue). Her routine re-tasks her this way (task 0xA4 into the primary slot,
+// then the ambient brain 0x2E), so only the player task may take the primary
+// slot and 0x2E is refused anywhere. The first 64 sets are logged.
+void GamePlayerInput::set_task_detour(uint8_t* tree, uint8_t* task, uint32_t slot)
+{
+    auto* self = instance_.load(std::memory_order_acquire);
+    const auto original = reinterpret_cast<void (*)(void*, void*, uint32_t)>(
+        self ? self->set_task_original_.load(std::memory_order_acquire) : nullptr);
+    if (self && tree) {
+        void* ped = reinterpret_cast<void*>(*reinterpret_cast<uintptr_t*>(tree + 8) & ~uintptr_t{0xF});
+        for (uint32_t i = 1; ped && i < max_user_slots; ++i) {
+            if (self->live_[i].ped.load(std::memory_order_acquire) != ped)
+                continue;
+            const uint32_t id = task ? (*reinterpret_cast<uint32_t*>(task + 0xD0) & 0x7FF) : 0xFFFF;
+            int tree_ix = -1;
+            if (auto* c46 = reinterpret_cast<C12Fn>(self->base_ + kGetC46)(at<uint32_t>(ped, 0x9C)))
+                for (int k = 0; k < 4; ++k)
+                    if (at<uint8_t*>(c46, 0x650 + 8 * k) == tree)
+                        tree_ix = k;
+            // Tree 2 slot 0 is the ped's primary task: only the player task may
+            // take it. The ambient brain is refused anywhere.
+            // Tree 0 slot 3 is where her routine puts its own tasks (0x1, 0x72).
+            const bool refuse = task && (id == kAmbientBrainTask ||
+                                         (tree_ix == 2 && slot == 0 && id != kOnFootTask) ||
+                                         (tree_ix == 0 && slot == 3));
+            const uintptr_t rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - self->base_;
+            // Log each distinct (id, tree, slot, caller) once, up to 64 of them.
+            const uint64_t key = (static_cast<uint64_t>(id) << 48) ^ (static_cast<uint64_t>(tree_ix & 0xF) << 44) ^
+                                 (static_cast<uint64_t>(slot & 0xF) << 40) ^ rva;
+            bool fresh = true;
+            const uint32_t seen = std::min<uint32_t>(self->set_task_logged_.load(std::memory_order_relaxed), 64);
+            for (uint32_t k = 0; k < seen; ++k)
+                if (self->set_task_seen_[k].load(std::memory_order_relaxed) == key)
+                    fresh = false;
+            const uint32_t n = fresh ? self->set_task_logged_.fetch_add(1, std::memory_order_relaxed) : 64;
+            if (n < 64) {
+                self->set_task_seen_[n].store(key, std::memory_order_relaxed);
+                char b[128];
+                SYSTEMTIME t{};
+                GetLocalTime(&t);
+                std::snprintf(b, sizeof b, "%02u:%02u:%02u.%03u set task 0x%X on user slot %u ped: tree %d slot %u from %08llX%s",
+                              t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, id, i, tree_ix, slot, static_cast<unsigned long long>(rva),
+                              refuse ? " (refused)" : "");
+                self->log(VISE_LOG_INFO, b);
+            }
+            if (refuse) {
+                // Same disposal as the game uses for a task it drops (0x011E4B61).
+                (*reinterpret_cast<void (***)(void*, int)>(task))[0](task, 1);
+                return;
+            }
+            break;
+        }
+    }
+    if (original)
+        original(tree, task, slot);
+}
+
 bool GamePlayerInput::install_hook() noexcept
 {
+    if (!set_task_hook_.installed()) {
+        std::string err;
+        const Expected* e = nullptr;
+        for (const auto& x : kExpected)
+            if (x.rva == kSetTask)
+                e = &x;
+        if (!set_task_hook_.install(reinterpret_cast<void*>(base_ + kSetTask),
+                                    reinterpret_cast<void*>(&set_task_detour),
+                                    std::span<const uint8_t>(e->bytes.data(), e->len), kSetTaskMove,
+                                    std::nullopt, &err, &set_task_original_)) {
+            log(VISE_LOG_ERROR, "set task hook failed: " + err);
+            return false;
+        }
+    }
+    if (!post_request_hook_.installed()) {
+        std::string err;
+        const Expected* e = nullptr;
+        for (const auto& x : kExpected)
+            if (x.rva == kPostRequestMgr)
+                e = &x;
+        if (!post_request_hook_.install(reinterpret_cast<void*>(base_ + kPostRequestMgr),
+                                        reinterpret_cast<void*>(&post_request_detour),
+                                        std::span<const uint8_t>(e->bytes.data(), e->len), kPostRequestMgrMove,
+                                        std::nullopt, &err, &post_request_original_)) {
+            log(VISE_LOG_ERROR, "task request hook failed: " + err);
+            return false;
+        }
+    }
     if (!local_only_hook_.installed()) {
         std::string err;
         const Expected* e = nullptr;
@@ -865,17 +1006,34 @@ void GamePlayerInput::tick() noexcept
             auto* c46 = reinterpret_cast<C12Fn>(base_ + kGetC46)(at<uint32_t>(p, 0x9C));
             return c46 ? at<uint64_t>(c46 + 0x120, 0x70) : 0;
         };
+        void* jason = at<void*>(reinterpret_cast<void*>(base_ + 0x0AB56E38), 0);
+        auto ground_of = [&](void* p) -> uint32_t {
+            if (!p)
+                return 0;
+            auto* c32 = reinterpret_cast<C12Fn>(base_ + kGetC32)(at<uint32_t>(p, 0x9C));
+            return c32 ? at<uint32_t>(c32, 0x234) : 0xFFFFFFFF;
+        };
+        auto tag_of = [&](void* p) -> bool {
+            return p && reinterpret_cast<bool (*)(void*)>(base_ + kFreefallTag)(p);
+        };
         const uint64_t lm = mask_of(promoted_[1]);
-        const uint64_t jm = mask_of(at<void*>(reinterpret_cast<void*>(base_ + 0x0AB56E38), 0));
-        if (promoted_[1] && (lm != last_mask_[0] || jm != last_mask_[1])) {
+        const uint64_t jm = mask_of(jason);
+        const uint32_t lg = ground_of(promoted_[1]), jg = ground_of(jason);
+        const bool lt = tag_of(promoted_[1]), jt = tag_of(jason);
+        const uint64_t sig = (static_cast<uint64_t>(lg & 0x30) << 8) | (jg & 0x30) | (lt ? 1u : 0u) | (jt ? 2u : 0u);
+        if (promoted_[1] && (lm != last_mask_[0] || jm != last_mask_[1] || sig != last_sig_)) {
             last_mask_[0] = lm;
             last_mask_[1] = jm;
+            last_sig_ = sig;
             SYSTEMTIME t{};
             GetLocalTime(&t);
-            char b[160];
-            std::snprintf(b, sizeof b, "%02u:%02u:%02u.%03u running tasks: routed=%016llX local=%016llX",
+            char b[224];
+            std::snprintf(b, sizeof b,
+                          "%02u:%02u:%02u.%03u running tasks: routed=%016llX local=%016llX "
+                          "c32+234 routed=%08X local=%08X freefall routed=%d local=%d",
                           t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
-                          static_cast<unsigned long long>(lm), static_cast<unsigned long long>(jm));
+                          static_cast<unsigned long long>(lm), static_cast<unsigned long long>(jm),
+                          lg, jg, lt ? 1 : 0, jt ? 1 : 0);
             log(VISE_LOG_INFO, b);
         }
     }
