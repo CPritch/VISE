@@ -96,6 +96,8 @@ private:
     std::array<Shadow, max_user_slots> shadows_{};
     std::atomic<uint64_t> routed_hits_{0};
     std::atomic<uint64_t> asked_{0};
+    std::atomic<uint64_t> onfoot_asked_{0};  // from the on-foot player task (diagnostic)
+    uint64_t onfoot_logged_ = 0;
     // Who asks for a routed ped's control (diagnostic): return RVAs and counts.
     static constexpr std::size_t kCallers = 96;
     std::array<std::atomic<uintptr_t>, kCallers> caller_rva_{};

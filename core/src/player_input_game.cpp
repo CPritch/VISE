@@ -391,6 +391,11 @@ void* GamePlayerInput::control_for_ped_detour(void* ped, bool check_disabled)
                 continue;
             self->asked_.fetch_add(1, std::memory_order_relaxed);
             {
+                const uintptr_t r = reinterpret_cast<uintptr_t>(_ReturnAddress()) - self->base_;
+                if (r == 0x00DF51A9 || r == 0x00DF2F7C)
+                    self->onfoot_asked_.fetch_add(1, std::memory_order_relaxed);
+            }
+            {
                 const uintptr_t rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - self->base_;
                 for (std::size_t k = 0; k < kCallers; ++k) {
                     uintptr_t cur = self->caller_rva_[k].load(std::memory_order_relaxed);
@@ -542,9 +547,27 @@ void GamePlayerInput::fill_shadow(Shadow& s, uint32_t user_slot) noexcept
     s.bound = bound_values;
     if (active != s.last_active) {
         s.last_active = active;
-        char buf[96];
-        std::snprintf(buf, sizeof buf, "user slot %u: %u control value(s) active (device slot %u)",
-                      user_slot, active, dev_slot);
+        // What the on-foot task reads for movement: handles at S+0x2B54 (X) / +0x2B58 (Y).
+        std::string mv;
+        for (std::size_t off : {std::size_t{0x2B54}, std::size_t{0x2B58}}) {
+            const uint32_t raw = at<uint32_t>(s.control, off);
+            const uint32_t h = raw & 0xFFFFu;
+            char m[160];
+            if (h < s.values) {
+                uint8_t* e = s.table + h * kValueEntry;
+                auto* src0 = at<uint8_t*>(e, 0xD8);
+                std::snprintf(m, sizeof m, " [+%zX raw=%08X layer=%u/%u flags158=%X io45=%u io46=%u src0=%.2f n=%u]",
+                              off, raw, (raw >> 16) & 0xFFu, at<uint8_t>(s.control, 0x2A45),
+                              at<uint32_t>(e, 0x158), at<uint8_t>(e, 0xD0 + 0x45), at<uint8_t>(e, 0xD0 + 0x46),
+                              src0 ? static_cast<double>(at<float>(src0, 4)) : -99.0, at<uint32_t>(e, 0xD4));
+            } else {
+                std::snprintf(m, sizeof m, " [+%zX raw=%08X out of range]", off, raw);
+            }
+            mv += m;
+        }
+        char buf[512];
+        std::snprintf(buf, sizeof buf, "user slot %u: %u control value(s) active (device slot %u) move:%s",
+                      user_slot, active, dev_slot, mv.c_str());
         log(VISE_LOG_INFO, buf);
     }
 }
@@ -775,6 +798,24 @@ void GamePlayerInput::tick() noexcept
             line += b;
         }
         log(VISE_LOG_INFO, line);
+    }
+    if (ticks_ % 60 == 0) {
+        const uint64_t n = onfoot_asked_.load(std::memory_order_relaxed);
+        const bool on = n != onfoot_logged_;
+        static bool was_on = false;
+        if (on != was_on) {
+            was_on = on;
+            log(VISE_LOG_INFO, std::string(on ? "routed ped: on-foot player task running"
+                                              : "routed ped: on-foot player task not running") +
+                                   " (tick " + std::to_string(ticks_) + ", " + [] {
+                                       SYSTEMTIME t{};
+                                       GetLocalTime(&t);
+                                       char b[16];
+                                       std::snprintf(b, sizeof b, "%02u:%02u:%02u", t.wHour, t.wMinute, t.wSecond);
+                                       return std::string(b);
+                                   }() + ")");
+        }
+        onfoot_logged_ = n;
     }
     if (++ticks_ % 300 == 0) {
         const uint64_t hits = routed_hits_.load(std::memory_order_relaxed);
