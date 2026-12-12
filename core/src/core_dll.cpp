@@ -8,6 +8,7 @@
 #include <vise/interaction_text.hpp>
 #include <vise/outfit_collections.hpp>
 #include <vise/vehicle_create.hpp>
+#include <vise/player_input_game.hpp>
 #include <vise/inline_hook.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/near_hook.hpp>
@@ -4062,6 +4063,14 @@ private:
                     "native registry attached to core (count=" +
                         std::to_string(native_registry.count()) + ")");
             }
+            // ABI 1.3 player_input: offered only if every game function it touches matches.
+            vise::core::GamePlayerInput player_input;
+            if (player_input.start(matched_base, match->identity.image_size,
+                                   [this](vise_log_level_t level, const std::string& line) {
+                                       log(level, line);
+                                   })) {
+                core.set_player_input(&player_input);
+            }
             vise::offline::PluginManager manager(core, {
                 .watch = config.enable_plugin_watch,
                 .extension = u8".asi",
@@ -4383,8 +4392,9 @@ private:
             auto total_ticks = vise::offline::run_plugin_worker(
                 manager, {wait_mutex_, wait_cv_, stop_requested_, plugin_reload_requests_},
                 config.enable_plugin_watch, !using_script_thread_hook, tick_interval,
-                [&core](double dt_seconds, uint64_t ticks) {
+                [&core, &player_input](double dt_seconds, uint64_t ticks) {
                     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+                    player_input.tick();
                     (void)core.dispatch(dt_seconds);
                     g_tick_count.store(ticks, std::memory_order_relaxed);
                 },
@@ -4452,6 +4462,8 @@ private:
             log(VISE_LOG_INFO, "tick loop stopped; total_ticks=" + std::to_string(total_ticks));
             log(VISE_LOG_INFO, "unloading plugins");
             manager.unload_all();
+            core.set_player_input(nullptr);
+            player_input.stop();
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             log(VISE_LOG_INFO, "vise_core worker stopped");
         } catch (...) {

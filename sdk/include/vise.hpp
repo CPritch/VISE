@@ -326,6 +326,26 @@ public:
         return api_->target_image(api_->ctx, out_info);
     }
 
+    // ABI 1.3, capability "player_input".
+    vise_status_t input_assign_pad(uint32_t user_slot, int32_t *out_assigned) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, input_assign_pad),
+                      sizeof(api_->input_assign_pad)) ||
+            !api_->input_assign_pad)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->input_assign_pad(api_->ctx, user_slot, out_assigned);
+    }
+
+    vise_status_t input_route_ped(NativeHandle ped, uint32_t user_slot) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, input_route_ped),
+                      sizeof(api_->input_route_ped)) ||
+            !api_->input_route_ped)
+            return VISE_ERR_NOT_SUPPORTED;
+        const vise_entity_handle_v1 h{ped.lo, ped.hi};
+        return api_->input_route_ped(api_->ctx, &h, user_slot);
+    }
+
 private:
     [[nodiscard]] bool has_slot(std::size_t offset, std::size_t slot_size) const noexcept
     {

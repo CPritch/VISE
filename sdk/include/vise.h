@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 2
+#define VISE_ABI_MINOR 3
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -101,6 +101,13 @@ typedef struct vise_target_image_info_v1 {
     vise_str_view_t build;  /* Borrowed view valid for the life of the host session */
 } vise_target_image_info_v1;
 
+/* A script entity handle as natives take and return it: 2 consecutive
+ * 64-bit script stack cells (ABI 1.3). */
+typedef struct vise_entity_handle_v1 {
+    uint64_t lo;
+    uint64_t hi;
+} vise_entity_handle_v1;
+
 /*
  * Size-tagged host vtable. Always check size, abi_major, and abi_minor
  * before calling anything. ctx is an opaque host pointer; pass it back
@@ -182,6 +189,25 @@ typedef struct vise_host_api_v1 {
     vise_status_t (VISE_CALL *target_image)(
         void *ctx,
         vise_target_image_info_v1 *out_info);
+
+    /* --- Appended in ABI 1.3: local multiplayer input ("player_input") --- */
+
+    /* Gives input user slot user_slot (1..3) a connected controller that no
+     * user has claimed yet. Sets *out_assigned to 1 if one was assigned, 0 if
+     * none was waiting or the slot already has one. Script thread only. */
+    vise_status_t (VISE_CALL *input_assign_pad)(
+        void *ctx,
+        uint32_t user_slot,
+        int32_t *out_assigned);
+
+    /* Routes a ped's player controls to input user slot user_slot: the game
+     * reads that ped's controls from that user's controller. user_slot 0
+     * removes the route. A plugin's routes end when it stops. Script thread
+     * only. */
+    vise_status_t (VISE_CALL *input_route_ped)(
+        void *ctx,
+        const vise_entity_handle_v1 *ped,
+        uint32_t user_slot);
 } vise_host_api_v1;
 
 typedef struct vise_plugin_info_v1 {

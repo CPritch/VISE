@@ -120,6 +120,16 @@ bool Core::natives_enabled() const noexcept
     return native_registry_ != nullptr;
 }
 
+void Core::set_player_input(vise::core::PlayerInputService* service) noexcept
+{
+    player_input_ = service;
+}
+
+bool Core::player_input_enabled() const noexcept
+{
+    return player_input_ != nullptr;
+}
+
 void Core::set_menu_open(bool open) noexcept
 {
     menu_open_.store(open, std::memory_order_release);
@@ -224,6 +234,8 @@ void Core::clear(Plugin& owner) noexcept
         if (slot.owner == &owner)
             erase_ui(slot);
     }
+    if (player_input_)
+        player_input_->release(&owner);
 }
 
 vise_status_t Core::add(Plugin& owner, vise_tick_fn callback, void* user,
@@ -356,7 +368,7 @@ Core::Plugin::Plugin(Core& core) noexcept
       api_{sizeof(vise_host_api_v1), VISE_ABI_MAJOR, VISE_ABI_MINOR, this,
            log, register_tick, unregister_tick, query, register_ui, unregister_ui,
            invoke_native, invoke_interface, resolve_native_name,
-           is_menu_open, target_image}
+           is_menu_open, target_image, input_assign_pad, input_route_ped}
 {
 }
 
@@ -577,7 +589,8 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
     *out = active && (capability == "script_tick" ||
                       (plugin.core_.overlay_enabled_ && capability == "overlay") ||
                       (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
-                      (plugin.core_.has_target_image() && capability == "target_image"));
+                      (plugin.core_.has_target_image() && capability == "target_image") ||
+                      (plugin.core_.player_input_ != nullptr && capability == "player_input"));
     return VISE_OK;
 }
 
@@ -763,6 +776,37 @@ vise_status_t VISE_CALL Core::Plugin::target_image(void* ctx,
         plugin.core_.target_build_len_,
     };
     return VISE_OK;
+}
+
+vise_status_t VISE_CALL Core::Plugin::input_assign_pad(void* ctx, uint32_t user_slot,
+                                                       int32_t* out_assigned) noexcept
+{
+    if (!out_assigned)
+        return VISE_ERR_INVALID_ARG;
+    *out_assigned = 0;
+    if (!ctx || user_slot == 0u ||
+        user_slot >= vise::core::PlayerInputService::max_user_slots)
+        return VISE_ERR_INVALID_ARG;
+
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_ != State::running || !plugin.core_.in_script_tick_ ||
+        !plugin.core_.player_input_)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.player_input_->assign_pad(user_slot, *out_assigned);
+}
+
+vise_status_t VISE_CALL Core::Plugin::input_route_ped(void* ctx, const vise_entity_handle_v1* ped,
+                                                      uint32_t user_slot) noexcept
+{
+    if (!ctx || !ped || (ped->lo == 0u && ped->hi == 0u) ||
+        user_slot >= vise::core::PlayerInputService::max_user_slots)
+        return VISE_ERR_INVALID_ARG;
+
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_ != State::running || !plugin.core_.in_script_tick_ ||
+        !plugin.core_.player_input_)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.player_input_->route_ped(&plugin, *ped, user_slot);
 }
 
 } // namespace vise::offline

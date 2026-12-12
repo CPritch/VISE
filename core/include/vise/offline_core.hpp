@@ -3,6 +3,7 @@
 #include <vise.h>
 #include <vise/fault_guard.hpp>
 #include <vise/native_registry.hpp>
+#include <vise/player_input.hpp>
 
 #include <array>
 #include <atomic>
@@ -73,6 +74,11 @@ public:
     void clear_target_image() noexcept;
     bool has_target_image() const noexcept;
 
+    // Local multiplayer input exposed via ABI 1.3 ("player_input" capability).
+    // Caller keeps the service alive until Core is destroyed or cleared with nullptr.
+    void set_player_input(vise::core::PlayerInputService* service) noexcept;
+    bool player_input_enabled() const noexcept;
+
     // Each dispatch uses the registration order at its start. Removals take
     // effect immediately, and new registrations begin on the next dispatch.
     vise_status_t dispatch(double dt_seconds) noexcept;
@@ -121,6 +127,9 @@ public:
         static vise_status_t VISE_CALL is_menu_open(void*, int32_t*) noexcept;
         static vise_status_t VISE_CALL target_image(void*,
                                                     vise_target_image_info_v1*) noexcept;
+        static vise_status_t VISE_CALL input_assign_pad(void*, uint32_t, int32_t*) noexcept;
+        static vise_status_t VISE_CALL input_route_ped(void*, const vise_entity_handle_v1*,
+                                                       uint32_t) noexcept;
 
         Core& core_;
         const vise_host_api_v1 api_;
@@ -167,6 +176,7 @@ private:
     LogSink sink_;
     void* log_context_;
     const vise::core::NativeRegistry* native_registry_ = nullptr;
+    vise::core::PlayerInputService* player_input_ = nullptr;
     bool overlay_enabled_ = false;
     bool lifecycle_active_ = false;
     bool dispatching_ = false;

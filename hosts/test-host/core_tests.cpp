@@ -1538,6 +1538,107 @@ bool abi_12_accessors()
     return true;
 }
 
+
+struct FakePlayerInput final : vise::core::PlayerInputService {
+    int assigns = 0;
+    uint32_t last_slot = 0;
+    const void* last_owner = nullptr;
+    vise_entity_handle_v1 last_ped{};
+    int routes = 0;
+    int releases = 0;
+    const void* released = nullptr;
+
+    vise_status_t assign_pad(uint32_t user_slot, int32_t& out_assigned) noexcept override
+    {
+        ++assigns;
+        last_slot = user_slot;
+        out_assigned = 1;
+        return VISE_OK;
+    }
+    vise_status_t route_ped(const void* owner, const vise_entity_handle_v1& ped,
+                            uint32_t user_slot) noexcept override
+    {
+        ++routes;
+        last_owner = owner;
+        last_ped = ped;
+        last_slot = user_slot;
+        return VISE_OK;
+    }
+    void release(const void* owner) noexcept override
+    {
+        ++releases;
+        released = owner;
+    }
+};
+
+struct PlayerInputTickState {
+    const vise_host_api_v1* api = nullptr;
+    vise_status_t assign = VISE_ERR_INTERNAL;
+    int32_t assigned = -1;
+    vise_status_t route = VISE_ERR_INTERNAL;
+    vise_status_t bad_slot = VISE_ERR_INTERNAL;
+    vise_status_t bad_ped = VISE_ERR_INTERNAL;
+};
+
+void VISE_CALL player_input_tick(void* user, double)
+{
+    auto& st = *static_cast<PlayerInputTickState*>(user);
+    const vise::Host api(st.api);
+    st.assign = api.input_assign_pad(1u, &st.assigned);
+    st.route = api.input_route_ped(vise::NativeHandle{0x873AFF2Eu, 0x200066B1D621Cu}, 1u);
+    int32_t ignored = 0;
+    st.bad_slot = api.input_assign_pad(0u, &ignored);
+    st.bad_ped = api.input_route_ped(vise::NativeHandle{}, 1u);
+}
+
+bool abi_13_player_input()
+{
+    Core core;
+    CHECK(!core.player_input_enabled());
+    Core::Plugin plugin(core);
+    CHECK(plugin.start(init_first) == VISE_OK);
+    const vise::Host api(first_api);
+
+    // 1. Without a service the capability is absent and calls are UNAVAILABLE.
+    int32_t present = -1;
+    CHECK(api.query_capability("player_input", &present) == VISE_OK && present == 0);
+    int32_t assigned = -1;
+    CHECK(api.input_assign_pad(1u, &assigned) == VISE_ERR_UNAVAILABLE && assigned == 0);
+
+    FakePlayerInput fake;
+    core.set_player_input(&fake);
+    CHECK(core.player_input_enabled());
+    CHECK(api.query_capability("player_input", &present) == VISE_OK && present == 1);
+
+    // 2. Outside a script tick the calls are UNAVAILABLE and never reach the service.
+    CHECK(api.input_assign_pad(1u, &assigned) == VISE_ERR_UNAVAILABLE);
+    CHECK(api.input_route_ped(vise::NativeHandle{1u, 2u}, 1u) == VISE_ERR_UNAVAILABLE);
+    CHECK(fake.assigns == 0 && fake.routes == 0);
+    CHECK(api.input_assign_pad(1u, nullptr) == VISE_ERR_INVALID_ARG);
+
+    // 3. Inside a script tick they reach the service; bad arguments are refused first.
+    PlayerInputTickState st;
+    st.api = first_api;
+    vise_handle_t tick{};
+    CHECK(api.register_tick(&player_input_tick, &st, &tick) == VISE_OK);
+    CHECK(core.dispatch(0.016) == VISE_OK);
+    CHECK(st.assign == VISE_OK && st.assigned == 1);
+    CHECK(st.route == VISE_OK);
+    CHECK(st.bad_slot == VISE_ERR_INVALID_ARG);
+    CHECK(st.bad_ped == VISE_ERR_INVALID_ARG);
+    CHECK(fake.assigns == 1 && fake.routes == 1);
+    CHECK(fake.last_slot == 1u);
+    CHECK(fake.last_ped.lo == 0x873AFF2Eu && fake.last_ped.hi == 0x200066B1D621Cu);
+    CHECK(fake.last_owner != nullptr);
+
+    // 4. Stopping the plugin releases its routes, with the same owner.
+    const void* owner = fake.last_owner;
+    plugin.stop();
+    CHECK(fake.releases >= 1 && fake.released == owner);
+    core.set_player_input(nullptr);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1563,7 +1664,7 @@ int main(int argc, char** argv)
         return ui_overlay() ? 0 : 1;
 
     if (scenario == "natives_abi")
-        return (natives_abi() && abi_12_accessors()) ? 0 : 1;
+        return (natives_abi() && abi_12_accessors() && abi_13_player_input()) ? 0 : 1;
 
     std::fputs(
         "Expected registration, dispatch, lifecycle, shutdown, deferred_stop, diagnostics, "

@@ -1,0 +1,95 @@
+#pragma once
+
+// Game implementation of PlayerInputService for build 1.0.2.1 (Windows x64).
+//
+// - assign_pad moves an unclaimed controller into an input user slot with the
+//   game's own input user manager functions.
+// - route_ped hooks the ped -> player control lookup. For a routed ped it
+//   returns a shadow copy of the player control whose values VISE fills each
+//   script tick from that user slot's pad.
+//
+// Every game function it calls or hooks is checked against its expected bytes
+// at start(); on any mismatch the service is not offered.
+
+#include <vise/jump_hook.hpp>
+#include <vise/player_input.hpp>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace vise::core {
+
+class GamePlayerInput final : public PlayerInputService {
+public:
+    using LogFn = std::function<void(vise_log_level_t, const std::string&)>;
+
+    GamePlayerInput() noexcept = default;
+    ~GamePlayerInput() override;
+    GamePlayerInput(const GamePlayerInput&) = delete;
+    GamePlayerInput& operator=(const GamePlayerInput&) = delete;
+
+    // Checks the game image. Returns false (and logs why) if anything differs.
+    bool start(uintptr_t image_base, uint64_t image_size, LogFn log);
+    // Removes the hook. Shadow controls stay allocated: a game thread may
+    // still hold a pointer it got from the lookup.
+    void stop() noexcept;
+
+    // Script thread, once per tick before plugins run: resolves routed peds
+    // and fills each routed user slot's shadow control from its pad.
+    void tick() noexcept;
+
+    vise_status_t assign_pad(uint32_t user_slot, int32_t& out_assigned) noexcept override;
+    vise_status_t route_ped(const void* owner, const vise_entity_handle_v1& ped,
+                            uint32_t user_slot) noexcept override;
+    void release(const void* owner) noexcept override;
+
+private:
+    struct Route {
+        const void* owner = nullptr;
+        vise_entity_handle_v1 ped{};
+        uint32_t user_slot = 0;
+    };
+
+    // One per user slot; [0] is unused (slot 0 is the game's own control).
+    struct Shadow {
+        uint8_t* control = nullptr;
+        uint8_t* table = nullptr;
+        uint32_t values = 0;
+        uint64_t built_from = 0;  // PC's value table pointer when built
+        std::vector<void*> owned;
+    };
+
+    static void* control_for_ped_detour(void* ped, bool check_disabled);
+    void* resolve_ped(const vise_entity_handle_v1& ped) const noexcept;
+    bool build_shadow(Shadow& s) noexcept;
+    void fill_shadow(Shadow& s, uint32_t user_slot) noexcept;
+    bool install_hook() noexcept;
+    void log(vise_log_level_t level, const std::string& line) const;
+
+    uintptr_t base_ = 0;
+    LogFn log_;
+    bool started_ = false;
+
+    std::mutex routes_mutex_;
+    std::vector<Route> routes_;
+
+    // Read by the detour on any thread.
+    struct Live {
+        std::atomic<void*> ped{nullptr};
+        std::atomic<void*> control{nullptr};
+    };
+    std::array<Live, max_user_slots> live_{};
+
+    std::array<Shadow, max_user_slots> shadows_{};
+    JumpHook hook_;
+    std::atomic<void*> original_{nullptr};
+
+    static std::atomic<GamePlayerInput*> instance_;
+};
+
+} // namespace vise::core
