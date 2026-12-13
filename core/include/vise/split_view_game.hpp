@@ -8,8 +8,8 @@
 // visibility and the draw lists are built. Every frame is flagged a camera
 // cut so temporal effects (anti-aliasing history, exposure, motion blur) do
 // not mix the views. Each frame's draw-list chunk is tagged with its view,
-// and presenting_view() tells the presenter (vise_split_view_presenting)
-// which view the picture it is showing is. Player 2's move stick is turned
+// and drawing_view() tells the presenter (vise_split_view_drawing_view) the
+// view of the chunk whose lists are being recorded. Player 2's move stick is turned
 // to steer relative to view 1's camera.
 //
 // VISE_SPLIT_VIEW=split turns the split on from 80 s in without a plugin,
@@ -49,9 +49,9 @@ public:
                              const vise_view_camera_v1* camera) noexcept override;
     void release(const void* owner) noexcept override;
 
-    // The view (0 or 1) of the chunk the render thread is drawing, read at a
-    // present; -1 when the split is off.
-    static int presenting_view() noexcept;
+    // The view (0 or 1) of the chunk the render thread is drawing, whose
+    // lists are being recorded; -1 for a chunk drawn with the split off.
+    static int drawing_view() noexcept;
 
 private:
     static void handoff_detour(uint8_t kick);
@@ -92,7 +92,8 @@ private:
     std::atomic<uint32_t> second_frames_{0};
     std::atomic<int> frame_view_{-1};
     std::array<std::atomic<int>, 2> chunk_view_{};
-    std::atomic<int> drawing_view_{-1};   // view of the chunk the render thread is drawing
+    std::atomic<int> drawing_view_{-1};
+    std::atomic<uint32_t> render_thread_{0};
 };
 
 } // namespace vise::core

@@ -21,6 +21,7 @@ constexpr uintptr_t kWaitChunk = 0x017BD6E0;     // (semaphore*): mov edx,1; jmp
                                                  //   waits here for the closed chunk it draws next (both paths);
                                                  //   larp hooks the draw (0x043C38A0) itself. Replaced.
 constexpr uintptr_t kSemaphoreWait = 0x002A1BE0; // (semaphore*, count)
+constexpr uintptr_t kDrawListMgr = 0x09C3B740;   // DL manager*; its chunk semaphore* at +0x4C0
 constexpr uintptr_t kMoveStick = 0x009628C0;     // (player task*, float mv[2]): the task ped's move stick, x right, y up
 constexpr uintptr_t kFrameForward = 0x0A02CF50;  // the frame camera's forward row (0x0A02CF40 + 0x10)
 constexpr uintptr_t kLocalPlayerPed = 0x0AB56E38; // CPed* g_LocalPlayerPed
@@ -185,15 +186,15 @@ bool GameSplitView::split_active() const noexcept
     return split_.load(std::memory_order_relaxed) || (test_ && now_us() - started_us_ >= kTestAfterUs);
 }
 
-int GameSplitView::presenting_view() noexcept
+int GameSplitView::drawing_view() noexcept
 {
     auto* self = instance_.load(std::memory_order_acquire);
     return self ? self->drawing_view_.load(std::memory_order_relaxed) : -1;
 }
 
-// The render thread has the closed chunk it draws next: the one the render
-// index names (flipped only once it is drawn). Its view holds until the next
-// chunk is taken, so the lists recorded for it and its present read it.
+// The render thread has taken the closed chunk it draws next: the one the
+// render index names (flipped only once it is drawn). Its view holds while
+// the chunk's lists are recorded, until the next chunk is taken.
 void GameSplitView::note_drawing() noexcept
 {
     const uint32_t d14 = *reinterpret_cast<uint32_t*>(base_ + kRenderIndex) & 1;
@@ -203,8 +204,13 @@ void GameSplitView::note_drawing() noexcept
 uint64_t GameSplitView::wait_detour(void* semaphore)
 {
     auto* self = instance_.load(std::memory_order_acquire);
+    // Only the chunk semaphore ([DL manager]+0x4C0); 0x057C3174 waits on another.
+    if (auto* mgr = *reinterpret_cast<uint8_t**>(self->base_ + kDrawListMgr);
+        mgr && semaphore == *reinterpret_cast<void**>(mgr + 0x4C0))
+        self->render_thread_.store(GetCurrentThreadId(), std::memory_order_relaxed);
     const uint64_t r = reinterpret_cast<uint64_t (*)(void*, uint32_t)>(self->base_ + kSemaphoreWait)(semaphore, 1);
-    self->note_drawing();
+    if (self->render_thread_.load(std::memory_order_relaxed) == GetCurrentThreadId())
+        self->note_drawing();
     return r;
 }
 

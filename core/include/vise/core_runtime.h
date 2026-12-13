@@ -67,10 +67,12 @@ VISE_CORE_API int VISE_CALL vise_core_bootstrap_utf8(const char* root_dir);
  * Safe to call multiple times; must be called outside the OS loader lock. */
 VISE_CORE_API void VISE_CALL vise_core_shutdown(void);
 
-/* Split screen (VISE_SPLIT_VIEW=split): the view, 0 or 1, of the picture the
- * game is presenting now; -1 when the game is not drawing two views. For a
- * presenter that places the two views side by side. */
-VISE_CORE_API int VISE_CALL vise_split_view_presenting(void);
+/* Split screen (ABI 1.4 split_view): the view, 0 or 1, of the frame whose
+ * command lists the game is recording now (from when its render thread takes
+ * the frame until it takes the next), or -1 for a frame drawn with one view.
+ * A presenter tags each list as it is closed and shows a present as the view
+ * of the lists submitted before it. */
+VISE_CORE_API int VISE_CALL vise_split_view_drawing_view(void);
 
 /* Writes a lock-free snapshot of the current runtime state into out_status.
  * Caller must initialize out_status->size >= VISE_CORE_STATUS_INFO_V1_SIZE (24)

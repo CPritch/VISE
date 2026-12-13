@@ -223,8 +223,8 @@ typedef struct vise_host_api_v1 {
 
     /* Starts (on != 0) or stops drawing a second view. The game then draws
      * its own camera (view 0) and view 1 on alternate frames, every frame a
-     * camera cut, and a presenter that asks vise_split_view_presenting()
-     * shows them side by side. View 1 follows view 0 until it is given a
+     * camera cut, and a presenter that asks vise_split_view_drawing_view()
+     * shows them side by side (vise_split_view_drawing_view in vise_core.dll). View 1 follows view 0 until it is given a
      * camera. A plugin's split ends when it stops. Script thread only. */
     vise_status_t (VISE_CALL *view_split)(
         void *ctx,
