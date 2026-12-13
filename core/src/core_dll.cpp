@@ -4659,6 +4659,15 @@ VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
         g_active_core->set_menu_open(is_open);
 }
 
+VISE_CORE_API int VISE_CALL vise_split_view_active(void)
+{
+#if defined(_WIN32)
+    return vise::core::GameSplitView::active() ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
 VISE_CORE_API int VISE_CALL vise_split_view_drawing_view(void)
 {
 #if defined(_WIN32)

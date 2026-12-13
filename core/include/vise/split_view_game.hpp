@@ -52,6 +52,8 @@ public:
     // The view (0 or 1) of the chunk the render thread is drawing, whose
     // lists are being recorded; -1 for a chunk drawn with the split off.
     static int drawing_view() noexcept;
+    // The split is on (asked for, or the test split's time has come).
+    static bool active() noexcept;
 
 private:
     static void handoff_detour(uint8_t kick);

@@ -192,6 +192,12 @@ int GameSplitView::drawing_view() noexcept
     return self ? self->drawing_view_.load(std::memory_order_relaxed) : -1;
 }
 
+bool GameSplitView::active() noexcept
+{
+    auto* self = instance_.load(std::memory_order_acquire);
+    return self && self->split_active();
+}
+
 // The render thread has taken the closed chunk it draws next: the one the
 // render index names (flipped only once it is drawn). Its view holds while
 // the chunk's lists are recorded, until the next chunk is taken.

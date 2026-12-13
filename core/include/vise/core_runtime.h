@@ -74,6 +74,11 @@ VISE_CORE_API void VISE_CALL vise_core_shutdown(void);
  * of the lists submitted before it. */
 VISE_CORE_API int VISE_CALL vise_split_view_drawing_view(void);
 
+/* Split screen: 1 while the split is on, else 0. A presenter that renders
+ * each view at half the output width resizes the game's targets when this
+ * changes. */
+VISE_CORE_API int VISE_CALL vise_split_view_active(void);
+
 /* Writes a lock-free snapshot of the current runtime state into out_status.
  * Caller must initialize out_status->size >= VISE_CORE_STATUS_INFO_V1_SIZE (24)
  * (passing either the legacy 24-byte size or sizeof(vise_core_status_info_t)).
