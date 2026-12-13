@@ -67,6 +67,11 @@ VISE_CORE_API int VISE_CALL vise_core_bootstrap_utf8(const char* root_dir);
  * Safe to call multiple times; must be called outside the OS loader lock. */
 VISE_CORE_API void VISE_CALL vise_core_shutdown(void);
 
+/* Split screen (VISE_SPLIT_VIEW=split): the view, 0 or 1, of the picture the
+ * game is presenting now; -1 when the game is not drawing two views. For a
+ * presenter that places the two views side by side. */
+VISE_CORE_API int VISE_CALL vise_split_view_presenting(void);
+
 /* Writes a lock-free snapshot of the current runtime state into out_status.
  * Caller must initialize out_status->size >= VISE_CORE_STATUS_INFO_V1_SIZE (24)
  * (passing either the legacy 24-byte size or sizeof(vise_core_status_info_t)).

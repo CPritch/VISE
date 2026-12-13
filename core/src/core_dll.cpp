@@ -9,6 +9,7 @@
 #include <vise/outfit_collections.hpp>
 #include <vise/vehicle_create.hpp>
 #include <vise/player_input_game.hpp>
+#include <vise/split_view_game.hpp>
 #include <vise/inline_hook.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/near_hook.hpp>
@@ -4075,6 +4076,11 @@ private:
                                    })) {
                 core.set_player_input(&player_input);
             }
+            // Split-screen experiments (VISE_SPLIT_VIEW); off unless asked for.
+            vise::core::GameSplitView split_view;
+            (void)split_view.start(matched_base, [this](vise_log_level_t level, const std::string& line) {
+                log(level, line);
+            });
             vise::offline::PluginManager manager(core, {
                 .watch = config.enable_plugin_watch,
                 .extension = u8".asi",
@@ -4471,6 +4477,7 @@ private:
             manager.unload_all();
             core.set_player_input(nullptr);
             player_input.stop();
+            split_view.stop();
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             log(VISE_LOG_INFO, "vise_core worker stopped");
         } catch (...) {
@@ -4647,6 +4654,15 @@ VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
     std::lock_guard<std::mutex> lk(g_active_core_mutex);
     if (g_active_core != nullptr)
         g_active_core->set_menu_open(is_open);
+}
+
+VISE_CORE_API int VISE_CALL vise_split_view_presenting(void)
+{
+#if defined(_WIN32)
+    return vise::core::GameSplitView::presenting_view();
+#else
+    return -1;
+#endif
 }
 
 } // extern "C"

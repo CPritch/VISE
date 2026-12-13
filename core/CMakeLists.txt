@@ -39,7 +39,7 @@ target_include_directories(vise_offline_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(vise_offline_core PUBLIC vise::sdk)
 if(WIN32)
     # The game side of ABI 1.3 player_input (Windows x64 only).
-    target_sources(vise_offline_core PRIVATE src/player_input_game.cpp)
+    target_sources(vise_offline_core PRIVATE src/player_input_game.cpp src/split_view_game.cpp)
     # WIC decodes picture_load's PNG/JPEG/BMP/GIF.
     target_link_libraries(vise_offline_core PUBLIC windowscodecs ole32)
 endif()
