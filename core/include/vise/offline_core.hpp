@@ -4,6 +4,7 @@
 #include <vise/fault_guard.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/player_input.hpp>
+#include <vise/split_view.hpp>
 
 #include <array>
 #include <atomic>
@@ -79,6 +80,9 @@ public:
     void set_player_input(vise::core::PlayerInputService* service) noexcept;
     bool player_input_enabled() const noexcept;
 
+    // Split screen exposed via ABI 1.4 ("split_view" capability).
+    void set_split_view(vise::core::SplitViewService* service) noexcept;
+
     // Each dispatch uses the registration order at its start. Removals take
     // effect immediately, and new registrations begin on the next dispatch.
     vise_status_t dispatch(double dt_seconds) noexcept;
@@ -130,6 +134,9 @@ public:
         static vise_status_t VISE_CALL input_assign_pad(void*, uint32_t, int32_t*) noexcept;
         static vise_status_t VISE_CALL input_route_ped(void*, const vise_entity_handle_v1*,
                                                        uint32_t) noexcept;
+        static vise_status_t VISE_CALL view_split(void*, int32_t) noexcept;
+        static vise_status_t VISE_CALL view_set_camera(void*, uint32_t,
+                                                       const vise_view_camera_v1*) noexcept;
 
         Core& core_;
         const vise_host_api_v1 api_;
@@ -177,6 +184,7 @@ private:
     void* log_context_;
     const vise::core::NativeRegistry* native_registry_ = nullptr;
     vise::core::PlayerInputService* player_input_ = nullptr;
+    vise::core::SplitViewService* split_view_ = nullptr;
     bool overlay_enabled_ = false;
     bool lifecycle_active_ = false;
     bool dispatching_ = false;

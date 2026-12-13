@@ -346,6 +346,24 @@ public:
         return api_->input_route_ped(api_->ctx, &h, user_slot);
     }
 
+    vise_status_t view_split(bool on) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, view_split), sizeof(api_->view_split)) ||
+            !api_->view_split)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->view_split(api_->ctx, on ? 1 : 0);
+    }
+
+    // camera nullptr: view 1 follows view 0 again.
+    vise_status_t view_set_camera(uint32_t view, const vise_view_camera_v1 *camera) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, view_set_camera),
+                      sizeof(api_->view_set_camera)) ||
+            !api_->view_set_camera)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->view_set_camera(api_->ctx, view, camera);
+    }
+
 private:
     [[nodiscard]] bool has_slot(std::size_t offset, std::size_t slot_size) const noexcept
     {

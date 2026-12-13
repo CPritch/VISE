@@ -4076,11 +4076,13 @@ private:
                                    })) {
                 core.set_player_input(&player_input);
             }
-            // Split-screen experiments (VISE_SPLIT_VIEW); off unless asked for.
+            // ABI 1.4 split_view: offered only if every game function it touches matches.
             vise::core::GameSplitView split_view;
-            (void)split_view.start(matched_base, [this](vise_log_level_t level, const std::string& line) {
-                log(level, line);
-            });
+            if (split_view.start(matched_base, [this](vise_log_level_t level, const std::string& line) {
+                    log(level, line);
+                })) {
+                core.set_split_view(&split_view);
+            }
             vise::offline::PluginManager manager(core, {
                 .watch = config.enable_plugin_watch,
                 .extension = u8".asi",
@@ -4477,6 +4479,7 @@ private:
             manager.unload_all();
             core.set_player_input(nullptr);
             player_input.stop();
+            core.set_split_view(nullptr);
             split_view.stop();
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             log(VISE_LOG_INFO, "vise_core worker stopped");

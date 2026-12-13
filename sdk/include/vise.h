@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 3
+#define VISE_ABI_MINOR 4
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -107,6 +107,16 @@ typedef struct vise_entity_handle_v1 {
     uint64_t lo;
     uint64_t hi;
 } vise_entity_handle_v1;
+
+/* ABI 1.4 split screen: a view's camera in world space. right, forward and
+ * up are unit vectors at right angles (forward is where the camera looks). */
+typedef struct vise_view_camera_v1 {
+    uint32_t size; /* sizeof(vise_view_camera_v1) */
+    float position[3];
+    float right[3];
+    float forward[3];
+    float up[3];
+} vise_view_camera_v1;
 
 /*
  * Size-tagged host vtable. Always check size, abi_major, and abi_minor
@@ -208,6 +218,24 @@ typedef struct vise_host_api_v1 {
         void *ctx,
         const vise_entity_handle_v1 *ped,
         uint32_t user_slot);
+
+    /* --- Appended in ABI 1.4: split screen ("split_view") --- */
+
+    /* Starts (on != 0) or stops drawing a second view. The game then draws
+     * its own camera (view 0) and view 1 on alternate frames, every frame a
+     * camera cut, and a presenter that asks vise_split_view_presenting()
+     * shows them side by side. View 1 follows view 0 until it is given a
+     * camera. A plugin's split ends when it stops. Script thread only. */
+    vise_status_t (VISE_CALL *view_split)(
+        void *ctx,
+        int32_t on);
+
+    /* Sets view 1's camera (view must be 1), drawn from the next frame on;
+     * camera NULL makes view 1 follow view 0 again. Script thread only. */
+    vise_status_t (VISE_CALL *view_set_camera)(
+        void *ctx,
+        uint32_t view,
+        const vise_view_camera_v1 *camera);
 } vise_host_api_v1;
 
 typedef struct vise_plugin_info_v1 {

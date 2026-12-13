@@ -125,6 +125,11 @@ void Core::set_player_input(vise::core::PlayerInputService* service) noexcept
     player_input_ = service;
 }
 
+void Core::set_split_view(vise::core::SplitViewService* service) noexcept
+{
+    split_view_ = service;
+}
+
 bool Core::player_input_enabled() const noexcept
 {
     return player_input_ != nullptr;
@@ -236,6 +241,8 @@ void Core::clear(Plugin& owner) noexcept
     }
     if (player_input_)
         player_input_->release(&owner);
+    if (split_view_)
+        split_view_->release(&owner);
 }
 
 vise_status_t Core::add(Plugin& owner, vise_tick_fn callback, void* user,
@@ -368,7 +375,8 @@ Core::Plugin::Plugin(Core& core) noexcept
       api_{sizeof(vise_host_api_v1), VISE_ABI_MAJOR, VISE_ABI_MINOR, this,
            log, register_tick, unregister_tick, query, register_ui, unregister_ui,
            invoke_native, invoke_interface, resolve_native_name,
-           is_menu_open, target_image, input_assign_pad, input_route_ped}
+           is_menu_open, target_image, input_assign_pad, input_route_ped,
+           view_split, view_set_camera}
 {
 }
 
@@ -590,7 +598,8 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
                       (plugin.core_.overlay_enabled_ && capability == "overlay") ||
                       (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
                       (plugin.core_.has_target_image() && capability == "target_image") ||
-                      (plugin.core_.player_input_ != nullptr && capability == "player_input"));
+                      (plugin.core_.player_input_ != nullptr && capability == "player_input") ||
+                      (plugin.core_.split_view_ != nullptr && capability == "split_view"));
     return VISE_OK;
 }
 
@@ -807,6 +816,27 @@ vise_status_t VISE_CALL Core::Plugin::input_route_ped(void* ctx, const vise_enti
         !plugin.core_.player_input_)
         return VISE_ERR_UNAVAILABLE;
     return plugin.core_.player_input_->route_ped(&plugin, *ped, user_slot);
+}
+
+vise_status_t VISE_CALL Core::Plugin::view_split(void* ctx, int32_t on) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_ != State::running || !plugin.core_.in_script_tick_ || !plugin.core_.split_view_)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.split_view_->set_split(&plugin, on != 0);
+}
+
+vise_status_t VISE_CALL Core::Plugin::view_set_camera(void* ctx, uint32_t view,
+                                                      const vise_view_camera_v1* camera) noexcept
+{
+    if (!ctx || view != 1u || (camera && camera->size < sizeof(vise_view_camera_v1)))
+        return VISE_ERR_INVALID_ARG;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_ != State::running || !plugin.core_.in_script_tick_ || !plugin.core_.split_view_)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.split_view_->set_camera(&plugin, view, camera);
 }
 
 } // namespace vise::offline
