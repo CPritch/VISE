@@ -60,6 +60,7 @@ private:
     static void cam_apply_detour(void* frame, void* camera, void* viewport);
     static void move_stick_detour(void* task, float* mv);
     static uint64_t wait_detour(void* semaphore);
+    static uint64_t composite_detour(void* a, uint64_t b, uint64_t c, uint64_t d);
     void note_drawing() noexcept;
 
     bool split_active() const noexcept;
@@ -74,6 +75,8 @@ private:
     JumpHook cam_hook_;
     JumpHook move_hook_;
     JumpHook wait_hook_;
+    JumpHook composite_hook_;
+    std::atomic<void*> composite_original_{nullptr};
     std::atomic<void*> move_original_{nullptr};
     std::atomic<void*> handoff_original_{nullptr};
     std::atomic<void*> cam_original_{nullptr};

@@ -1,6 +1,7 @@
 #include <vise/split_view_game.hpp>
 
 #include <windows.h>
+#include <intrin.h>
 
 #include <cmath>
 #include <cstdio>
@@ -27,12 +28,16 @@ constexpr uintptr_t kFrameForward = 0x0A02CF50;  // the frame camera's forward r
 constexpr uintptr_t kLocalPlayerPed = 0x0AB56E38; // CPed* g_LocalPlayerPed
 constexpr uintptr_t kUpdateIndex = 0x0A210D10;   // u32, chunk being built (flipped as it closes)
 constexpr uintptr_t kRenderIndex = 0x0A210D14;   // u32, chunk being drawn (flipped when drawn)
+constexpr uintptr_t kComposite = 0x00125BA0;     // (target*, u8): blends a 2D target over the back buffer
+constexpr uintptr_t kHudCompositeReturn = 0x00FDADB9; // after the HUD phase's call of it (0x00FDAAE0, single
+                                                       //   plane: the interface target over the frame)
 constexpr uintptr_t kFrameCamFlags = 0x0A02CFE4; // u16 flags of the frame's camera (0x0A02CF40 + 0xA4)
 constexpr uint16_t kCut = 0xC;                   // tested by 0x04DACD70 "camera cut this frame"
 
 constexpr uint8_t kHandoffBytes[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x35, 0x92, 0xC0};
 constexpr uint8_t kWaitBytes[] = {0xBA, 0x01, 0x00, 0x00, 0x00, 0xE9, 0xF6, 0x44, 0xAE, 0xFE};
 constexpr uint8_t kMoveStickBytes[] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0xCB};
+constexpr uint8_t kCompositeBytes[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
 constexpr uint8_t kCamApplyBytes[] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29};
 
 // Camera frame (0x0A02CF40 layout, also the object 0x04A247E0 takes): rows
@@ -72,6 +77,20 @@ void put3(uint8_t* frame, size_t at, const float (&v)[3])
     f[2] = v[2];
 }
 
+// Puts a view camera into a camera frame, its position relative to the
+// frame's own sector.
+void put_camera(uint8_t* f, const vise_view_camera_v1& cam)
+{
+    const auto* sectors = reinterpret_cast<const int16_t*>(f + kPosition + 12);
+    auto* pos = reinterpret_cast<float*>(f + kPosition);
+    put3(f, kRight, cam.right);
+    put3(f, kForward, cam.forward);
+    put3(f, kUp, cam.up);
+    pos[0] = cam.position[0] - kSector * static_cast<float>(sectors[0]);
+    pos[1] = cam.position[1] - kSector * static_cast<float>(sectors[1]);
+    pos[2] = cam.position[2];
+}
+
 } // namespace
 
 GameSplitView::~GameSplitView()
@@ -109,13 +128,15 @@ bool GameSplitView::start(uintptr_t image_base, LogFn log)
     install("wait", wait_hook_, kWaitChunk, reinterpret_cast<void*>(&wait_detour), kWaitBytes, 0, nullptr);
     install("move", move_hook_, kMoveStick, reinterpret_cast<void*>(&move_stick_detour), kMoveStickBytes, 9,
             &move_original_);
+    install("composite", composite_hook_, kComposite, reinterpret_cast<void*>(&composite_detour), kCompositeBytes, 8,
+            &composite_original_);
     const bool ok = failed.empty();
     if (!ok)
         err = failed + ": " + err;
     if (!ok) {
         for (const auto& [name, rva] : {std::pair{"handoff", kHandoff}, std::pair{"cam", kCamApply},
                                         std::pair{"wait", kWaitChunk},
-                                        std::pair{"move", kMoveStick}}) {
+                                        std::pair{"move", kMoveStick}, std::pair{"composite", kComposite}}) {
             const auto* b = static_cast<const uint8_t*>(at(rva));
             char line[96];
             std::snprintf(line, sizeof line, "%s %08llX: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
@@ -137,6 +158,7 @@ bool GameSplitView::start(uintptr_t image_base, LogFn log)
 void GameSplitView::stop() noexcept
 {
     split_.store(false, std::memory_order_relaxed);
+    (void)composite_hook_.uninstall();
     (void)move_hook_.uninstall();
     (void)wait_hook_.uninstall();
     (void)cam_hook_.uninstall();
@@ -196,6 +218,20 @@ bool GameSplitView::active() noexcept
 {
     auto* self = instance_.load(std::memory_order_acquire);
     return self && self->split_active();
+}
+
+// The HUD phase lays the interface over the frame (single plane). A view-1
+// frame shows player 2's view: player 1's interface is left off it.
+uint64_t GameSplitView::composite_detour(void* a, uint64_t b, uint64_t c, uint64_t d)
+{
+    auto* self = instance_.load(std::memory_order_acquire);
+    using Fn = uint64_t (*)(void*, uint64_t, uint64_t, uint64_t);
+    const auto original = reinterpret_cast<Fn>(self->composite_original_.load(std::memory_order_acquire));
+    if (_ReturnAddress() == reinterpret_cast<void*>(self->base_ + kHudCompositeReturn) &&
+        GetCurrentThreadId() == self->render_thread_.load(std::memory_order_relaxed) &&
+        self->drawing_view_.load(std::memory_order_relaxed) == 1)
+        return 0;
+    return original(a, b, c, d);
 }
 
 // The render thread has taken the closed chunk it draws next: the one the
@@ -274,13 +310,7 @@ void GameSplitView::cam_apply_detour(void* frame, void* camera, void* viewport)
     }
     auto* pos = reinterpret_cast<float*>(f + kPosition);
     if (has_camera) {
-        const auto* sectors = reinterpret_cast<const int16_t*>(f + kPosition + 12);
-        put3(f, kRight, cam.right);
-        put3(f, kForward, cam.forward);
-        put3(f, kUp, cam.up);
-        pos[0] = cam.position[0] - kSector * static_cast<float>(sectors[0]);
-        pos[1] = cam.position[1] - kSector * static_cast<float>(sectors[1]);
-        pos[2] = cam.position[2];
+        put_camera(f, cam);
     } else if (self->test_ && !self->split_.load(std::memory_order_relaxed)) {
         pos[0] += 3.0f;
         pos[2] += 6.0f;
@@ -288,8 +318,14 @@ void GameSplitView::cam_apply_detour(void* frame, void* camera, void* viewport)
     original(frame, camera, viewport);
     std::memcpy(f, saved, kFrameBytes);
     const uint32_t n = self->second_frames_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n == 1 || n == 300 || n == 3000)
-        self->log(VISE_LOG_INFO, "view 1 frame " + std::to_string(n) + (has_camera ? " (own camera)" : ""));
+    if (n == 1 || n == 300 || n == 3000) {
+        const auto u32 = [&](uintptr_t rva) { return *reinterpret_cast<const uint32_t*>(self->base_ + rva); };
+        char sizes[160];
+        std::snprintf(sizes, sizeof sizes, "; output %ux%u, render %ux%u, interface %ux%u, plane flag %u",
+                      u32(0x08FDC560), u32(0x091AC9FC), u32(0x099FECF8), u32(0x099FECFC), u32(0x092D7924),
+                      u32(0x092D7928), *reinterpret_cast<const uint8_t*>(self->base_ + 0x0A9438F4));
+        self->log(VISE_LOG_INFO, "view 1 frame " + std::to_string(n) + (has_camera ? " (own camera)" : "") + sizes);
+    }
 }
 
 // The move stick of a player task's ped (read by the on-foot player task,
