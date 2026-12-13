@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <span>
@@ -15,12 +17,21 @@ namespace {
 // docs/re/split-screen.md (couch-vi).
 constexpr uintptr_t kHandoff = 0x023CF6A0;       // (u8 kick): close the chunk, wait for / kick the render thread, build
 constexpr uintptr_t kCamApply = 0x04A247E0;      // (cam frame*, camera*, CViewport*): apply the frame to the view
+constexpr uintptr_t kWaitChunk = 0x017BD6E0;     // (semaphore*): mov edx,1; jmp 0x002A1BE0. The render thread
+                                                 //   waits here for the closed chunk it draws next (both paths);
+                                                 //   larp hooks the draw (0x043C38A0) itself. Replaced.
+constexpr uintptr_t kSemaphoreWait = 0x002A1BE0; // (semaphore*, count)
+constexpr uintptr_t kMoveStick = 0x009628C0;     // (player task*, float mv[2]): the task ped's move stick, x right, y up
+constexpr uintptr_t kFrameForward = 0x0A02CF50;  // the frame camera's forward row (0x0A02CF40 + 0x10)
+constexpr uintptr_t kLocalPlayerPed = 0x0AB56E38; // CPed* g_LocalPlayerPed
 constexpr uintptr_t kUpdateIndex = 0x0A210D10;   // u32, chunk being built (flipped as it closes)
 constexpr uintptr_t kRenderIndex = 0x0A210D14;   // u32, chunk being drawn (flipped when drawn)
 constexpr uintptr_t kFrameCamFlags = 0x0A02CFE4; // u16 flags of the frame's camera (0x0A02CF40 + 0xA4)
 constexpr uint16_t kCut = 0xC;                   // tested by 0x04DACD70 "camera cut this frame"
 
 constexpr uint8_t kHandoffBytes[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x35, 0x92, 0xC0};
+constexpr uint8_t kWaitBytes[] = {0xBA, 0x01, 0x00, 0x00, 0x00, 0xE9, 0xF6, 0x44, 0xAE, 0xFE};
+constexpr uint8_t kMoveStickBytes[] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0xCB};
 constexpr uint8_t kCamApplyBytes[] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29};
 
 // Camera frame (0x0A02CF40 layout, also the object 0x04A247E0 takes): rows
@@ -43,6 +54,13 @@ int64_t now_us()
     LARGE_INTEGER c{};
     QueryPerformanceCounter(&c);
     return c.QuadPart * 1000000 / freq;
+}
+
+// Heading of a forward vector, the game's convention: 0 looks along +y,
+// positive turns left (forward = (-sin h, cos h)).
+float heading_of(float x, float y)
+{
+    return std::atan2(-x, y);
 }
 
 void put3(uint8_t* frame, size_t at, const float (&v)[3])
@@ -75,13 +93,35 @@ bool GameSplitView::start(uintptr_t image_base, LogFn log)
 
     auto at = [&](uintptr_t rva) { return reinterpret_cast<void*>(base_ + rva); };
     std::string err;
-    bool ok = handoff_hook_.install(at(kHandoff), reinterpret_cast<void*>(&handoff_detour),
-                                    std::span<const uint8_t>(kHandoffBytes), 7, std::nullopt, &err,
-                                    &handoff_original_);
-    ok = ok && cam_hook_.install(at(kCamApply), reinterpret_cast<void*>(&cam_apply_detour),
-                                 std::span<const uint8_t>(kCamApplyBytes), 9, std::nullopt, &err,
-                                 &cam_original_);
+    std::string failed;
+    auto install = [&](const char* name, JumpHook& hook, uintptr_t rva, void* detour, std::span<const uint8_t> bytes,
+                       size_t move, std::atomic<void*>* original) {
+        if (!failed.empty())
+            return;
+        if (!hook.install(at(rva), detour, bytes, move, std::nullopt, &err, original))
+            failed = name;
+    };
+    install("handoff", handoff_hook_, kHandoff, reinterpret_cast<void*>(&handoff_detour), kHandoffBytes, 7,
+            &handoff_original_);
+    install("cam", cam_hook_, kCamApply, reinterpret_cast<void*>(&cam_apply_detour), kCamApplyBytes, 9,
+            &cam_original_);
+    install("wait", wait_hook_, kWaitChunk, reinterpret_cast<void*>(&wait_detour), kWaitBytes, 0, nullptr);
+    install("move", move_hook_, kMoveStick, reinterpret_cast<void*>(&move_stick_detour), kMoveStickBytes, 9,
+            &move_original_);
+    const bool ok = failed.empty();
+    if (!ok)
+        err = failed + ": " + err;
     if (!ok) {
+        for (const auto& [name, rva] : {std::pair{"handoff", kHandoff}, std::pair{"cam", kCamApply},
+                                        std::pair{"wait", kWaitChunk},
+                                        std::pair{"move", kMoveStick}}) {
+            const auto* b = static_cast<const uint8_t*>(at(rva));
+            char line[96];
+            std::snprintf(line, sizeof line, "%s %08llX: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                          name, static_cast<unsigned long long>(rva), b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                          b[8], b[9], b[10], b[11]);
+            this->log(VISE_LOG_INFO, line);
+        }
         this->log(VISE_LOG_ERROR, "hook install failed: " + err + "; split screen unavailable");
         stop();
         return false;
@@ -96,6 +136,8 @@ bool GameSplitView::start(uintptr_t image_base, LogFn log)
 void GameSplitView::stop() noexcept
 {
     split_.store(false, std::memory_order_relaxed);
+    (void)move_hook_.uninstall();
+    (void)wait_hook_.uninstall();
     (void)cam_hook_.uninstall();
     (void)handoff_hook_.uninstall();
 }
@@ -110,6 +152,7 @@ vise_status_t GameSplitView::set_split(const void* owner, bool on) noexcept
     if (!on) {
         std::lock_guard lock(camera_mutex_);
         has_camera_ = false;
+        steer_.store(false, std::memory_order_relaxed);
     }
     return VISE_OK;
 }
@@ -123,8 +166,11 @@ vise_status_t GameSplitView::set_camera(const void* owner, uint32_t view,
         return VISE_ERR_UNAVAILABLE;
     std::lock_guard lock(camera_mutex_);
     has_camera_ = camera != nullptr;
-    if (camera)
+    if (camera) {
         camera_ = *camera;
+        heading_.store(heading_of(camera->forward[0], camera->forward[1]), std::memory_order_relaxed);
+    }
+    steer_.store(has_camera_, std::memory_order_relaxed);
     return VISE_OK;
 }
 
@@ -142,10 +188,24 @@ bool GameSplitView::split_active() const noexcept
 int GameSplitView::presenting_view() noexcept
 {
     auto* self = instance_.load(std::memory_order_acquire);
-    if (!self || self->frame_view_.load(std::memory_order_relaxed) < 0)
-        return -1;
-    const uint32_t d14 = *reinterpret_cast<uint32_t*>(self->base_ + kRenderIndex) & 1;
-    return self->chunk_view_[d14].load(std::memory_order_relaxed);
+    return self ? self->drawing_view_.load(std::memory_order_relaxed) : -1;
+}
+
+// The render thread has the closed chunk it draws next: the one the render
+// index names (flipped only once it is drawn). Its view holds until the next
+// chunk is taken, so the lists recorded for it and its present read it.
+void GameSplitView::note_drawing() noexcept
+{
+    const uint32_t d14 = *reinterpret_cast<uint32_t*>(base_ + kRenderIndex) & 1;
+    drawing_view_.store(chunk_view_[d14].load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+uint64_t GameSplitView::wait_detour(void* semaphore)
+{
+    auto* self = instance_.load(std::memory_order_acquire);
+    const uint64_t r = reinterpret_cast<uint64_t (*)(void*, uint32_t)>(self->base_ + kSemaphoreWait)(semaphore, 1);
+    self->note_drawing();
+    return r;
 }
 
 // The frame's update -> render handoff (once per frame from 0x00812620 with
@@ -218,6 +278,28 @@ void GameSplitView::cam_apply_detour(void* frame, void* camera, void* viewport)
     const uint32_t n = self->second_frames_.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n == 1 || n == 300 || n == 3000)
         self->log(VISE_LOG_INFO, "view 1 frame " + std::to_string(n) + (has_camera ? " (own camera)" : ""));
+}
+
+// The move stick of a player task's ped (read by the on-foot player task,
+// which turns it into a heading relative to the frame's camera, view 0).
+// With view 1 on its own camera, a ped other than the local player's (player
+// 2's) has its stick turned by the angle from view 0's heading to view 1's,
+// so it steers relative to view 1.
+void GameSplitView::move_stick_detour(void* task, float* mv)
+{
+    auto* self = instance_.load(std::memory_order_acquire);
+    reinterpret_cast<void (*)(void*, float*)>(self->move_original_.load(std::memory_order_acquire))(task, mv);
+    if (!self->steer_.load(std::memory_order_relaxed) || !self->split_.load(std::memory_order_relaxed) || !mv)
+        return;
+    void* ped = *reinterpret_cast<void**>(static_cast<uint8_t*>(task) + 0x10);
+    if (!ped || ped == *reinterpret_cast<void**>(self->base_ + kLocalPlayerPed))
+        return;
+    const auto* f = reinterpret_cast<const float*>(self->base_ + kFrameForward);
+    const float d = self->heading_.load(std::memory_order_relaxed) - heading_of(f[0], f[1]);
+    const float c = std::cos(d), s = std::sin(d);
+    const float x = mv[0], y = mv[1];
+    mv[0] = x * c - y * s;
+    mv[1] = x * s + y * c;
 }
 
 } // namespace vise::core

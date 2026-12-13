@@ -9,7 +9,8 @@
 // cut so temporal effects (anti-aliasing history, exposure, motion blur) do
 // not mix the views. Each frame's draw-list chunk is tagged with its view,
 // and presenting_view() tells the presenter (vise_split_view_presenting)
-// which view the picture it is showing is.
+// which view the picture it is showing is. Player 2's move stick is turned
+// to steer relative to view 1's camera.
 //
 // VISE_SPLIT_VIEW=split turns the split on from 80 s in without a plugin,
 // with view 1 the game camera moved up and to the side (for testing).
@@ -55,6 +56,9 @@ public:
 private:
     static void handoff_detour(uint8_t kick);
     static void cam_apply_detour(void* frame, void* camera, void* viewport);
+    static void move_stick_detour(void* task, float* mv);
+    static uint64_t wait_detour(void* semaphore);
+    void note_drawing() noexcept;
 
     bool split_active() const noexcept;
     void log(vise_log_level_t level, const std::string& line) const;
@@ -66,6 +70,9 @@ private:
 
     JumpHook handoff_hook_;
     JumpHook cam_hook_;
+    JumpHook move_hook_;
+    JumpHook wait_hook_;
+    std::atomic<void*> move_original_{nullptr};
     std::atomic<void*> handoff_original_{nullptr};
     std::atomic<void*> cam_original_{nullptr};
 
@@ -78,11 +85,14 @@ private:
     mutable std::mutex camera_mutex_;
     bool has_camera_ = false;
     vise_view_camera_v1 camera_{};
+    std::atomic<bool> steer_{false};      // view 1 has its own camera
+    std::atomic<float> heading_{0.0f};    // view 1's heading
 
     std::atomic<uint32_t> frames_{0};
     std::atomic<uint32_t> second_frames_{0};
     std::atomic<int> frame_view_{-1};
     std::array<std::atomic<int>, 2> chunk_view_{};
+    std::atomic<int> drawing_view_{-1};   // view of the chunk the render thread is drawing
 };
 
 } // namespace vise::core
